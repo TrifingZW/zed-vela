@@ -231,7 +231,7 @@ impl MarkdownElement {
                     this.grid_cols_max_content(max_column_count as u16)
                 })
                 .mb_2()
-                .border(px(1.5))
+                .border(px(2.))
                 .border_color(border_color)
                 .rounded_sm()
                 .overflow_hidden(),
@@ -271,8 +271,8 @@ impl MarkdownElement {
                     .row_span(cell.row_span.min(total_rows - row_index) as u16)
                     .flex()
                     .flex_col()
-                    .when(column_index > 0, |this| this.border_l_1())
-                    .when(row_index > 0, |this| this.border_t_1())
+                    .when(column_index > 0, |this| this.border_l_2())
+                    .when(row_index > 0, |this| this.border_t_2())
                     .border_color(border_color)
                     .px_2()
                     .py_1()
@@ -338,8 +338,8 @@ impl MarkdownElement {
                 builder.push_div(
                     div()
                         .debug_selector(|| format!("html_table_cell_{row_index}_{column_index}"))
-                        .when(column_index > 0, |this| this.border_l_1())
-                        .when(row_index > 0, |this| this.border_t_1())
+                        .when(column_index > 0, |this| this.border_l_2())
+                        .when(row_index > 0, |this| this.border_t_2())
                         .border_color(border_color)
                         .when(row_index % 2 == 1, |this| {
                             this.bg(alternating_row_background)

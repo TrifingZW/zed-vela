@@ -1385,8 +1385,8 @@ impl SettingsPageItem {
                                 .group("setting-sub-item")
                                 .mx_8()
                                 .p_4()
-                                .border_t_1()
-                                .when(is_last_sub_field, |this| this.border_b_1())
+                                .border_t_2()
+                                .when(is_last_sub_field, |this| this.border_b_2())
                                 .when(is_last_sub_field && extra_bottom_padding, |this| {
                                     this.mb_8()
                                 })
@@ -3076,6 +3076,10 @@ impl SettingsWindow {
         cx: &mut Context<SettingsWindow>,
     ) -> Stateful<Div> {
         let has_query = !self.search_bar.read(cx).is_empty(cx);
+        // The 2px border is one pixel thicker per side than the original 1px
+        // design; add it back so the 22px clear button keeps 4px top/bottom
+        // clearance matching its right inset.
+        let search_height = rems_from_px(28_f32).to_pixels(window.rem_size()) + px(2.);
         let (a11y_value, a11y_text_runs) =
             text_field_a11y_state("settings-ui-search", &self.search_bar, window, cx);
 
@@ -3089,12 +3093,12 @@ impl SettingsWindow {
             .py_1()
             .pl_1p5()
             .pr_0p5()
-            .h_7()
+            .h(search_height)
             .mb_3()
             .gap_1p5()
             .rounded_sm()
             .bg(cx.theme().colors().editor_background)
-            .border_1()
+            .border_2()
             .border_color(cx.theme().colors().border)
             .child(Icon::new(IconName::MagnifyingGlass).color(Color::Muted))
             .child(self.search_bar.clone())
@@ -3262,7 +3266,7 @@ impl SettingsWindow {
             .p_2p5()
             .when(cfg!(target_os = "macos"), |this| this.pt_10())
             .flex_none()
-            .border_r_1()
+            .border_r_2()
             .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().panel_background)
             .child(self.render_search(window, cx))
@@ -3351,7 +3355,7 @@ impl SettingsWindow {
                     .p_2()
                     .pb_0p5()
                     .flex_shrink_0()
-                    .border_t_1()
+                    .border_t_2()
                     .border_color(cx.theme().colors().border_variant)
                     .child(
                         KeybindingHint::new(
@@ -4736,7 +4740,7 @@ impl Render for SettingsWindow {
                         .bg(cx.theme().colors().background)
                         .text_color(cx.theme().colors().text)
                         .when(!cfg!(target_os = "macos"), |this| {
-                            this.border_t_1().border_color(cx.theme().colors().border)
+                            this.border_t_2().border_color(cx.theme().colors().border)
                         })
                         .child(self.render_nav(window, cx))
                         .child(self.render_page(window, cx)),

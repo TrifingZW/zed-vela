@@ -8,7 +8,7 @@ use gpui::{
 };
 use settings::{SettingsContent, update_settings_file};
 use std::sync::Arc;
-use theme::CLIENT_SIDE_DECORATION_ROUNDING;
+use theme::{CLIENT_SIDE_DECORATION_BORDER, CLIENT_SIDE_DECORATION_ROUNDING};
 use ui::{ContextMenu, Divider, IconPosition, Indicator, Tooltip, prelude::*, right_click_menu};
 
 /// Describes how a status-bar item can be hidden by the user.
@@ -164,8 +164,10 @@ impl Render for StatusBar {
                             && !(sidebar.open && sidebar.side == SidebarSide::Left),
                         |el| el.rounded_bl(CLIENT_SIDE_DECORATION_ROUNDING),
                     )
-                    // This border is to avoid a transparent gap in the rounded corners
-                    .mb(px(-1.))
+                    // This border is to avoid a transparent gap in the rounded corners.
+                    // Zed Vela: match the window border drawn by
+                    // `client_side_decorations`.
+                    .mb(-CLIENT_SIDE_DECORATION_BORDER)
                     .mt({
                         #[cfg(target_os = "linux")]
                         let needs_gap_fix = {
@@ -177,7 +179,7 @@ impl Render for StatusBar {
                         let needs_gap_fix = false;
                         if needs_gap_fix { px(-1.) } else { px(0.) }
                     })
-                    .border_b(px(1.0))
+                    .border_b(CLIENT_SIDE_DECORATION_BORDER)
                     .border_color(cx.theme().colors().status_bar_background),
             })
             .child(self.render_left_tools(&sidebar, cx))

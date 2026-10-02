@@ -874,7 +874,9 @@ impl ThreadsArchiveView {
             .h(header_height)
             .map(|header| {
                 if !title_bar_visible {
-                    return header.mt_px();
+                    // Zed Vela: align with the tab bar below the 2px workspace
+                    // top border instead of upstream's 1px border.
+                    return header.mt(px(2.));
                 }
                 match window.window_decorations() {
                     Decorations::Client { .. } => apply_title_bar_insets(
@@ -883,7 +885,12 @@ impl ThreadsArchiveView {
                         right_window_controls,
                         false,
                     ),
-                    Decorations::Server => header.mt_px().pb_px(),
+                    // Zed Vela: the client-side insets scale with
+                    // `theme::CLIENT_SIDE_DECORATION_BORDER`, which keeps this header's
+                    // bottom border in step with the title bar's. The server case shifts
+                    // the header down by the 2px workspace border and reserves 2px at the
+                    // bottom so its content box matches the client-side one.
+                    Decorations::Server => header.mt(px(2.)).pb(px(2.)),
                 }
             })
             .when(left_window_controls, |this| {
@@ -901,7 +908,7 @@ impl ThreadsArchiveView {
             .when(!right_window_controls, |this| this.pr_1p5())
             .gap_1()
             .justify_between()
-            .border_b_1()
+            .border_b_2()
             .border_color(cx.theme().colors().border)
             .when(traffic_lights, |this| {
                 this.child(Divider::vertical().color(ui::DividerColor::Border))
@@ -979,7 +986,7 @@ impl ThreadsArchiveView {
             .pr_1p5()
             .h(Tab::content_height(cx))
             .justify_between()
-            .border_b_1()
+            .border_b_2()
             .border_color(cx.theme().colors().border)
             .child(
                 Label::new(count_label)
@@ -1634,7 +1641,7 @@ impl PickerDelegate for ProjectPickerDelegate {
                 .p_1p5()
                 .gap_1()
                 .justify_end()
-                .border_t_1()
+                .border_t_2()
                 .border_color(cx.theme().colors().border_variant)
                 .child(
                     Button::new("open_local_folder", "Choose from Local Folders")

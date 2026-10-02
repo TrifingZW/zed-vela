@@ -1046,7 +1046,7 @@ impl Editor {
             .h(relative(0.9))
             .justify_center()
             .rounded_sm()
-            .border_1()
+            .border_2()
             .border_color(text_color.opacity(0.1))
             .bg(text_color.opacity(0.15))
             .hover(|s| {
@@ -2572,7 +2572,7 @@ impl Editor {
         v_flex()
             .w_full()
             .bg(colors.editor_background)
-            .border_b_1()
+            .border_b_2()
             .border_color(colors.border)
             .px_2()
             .pb_2()
@@ -2621,7 +2621,7 @@ impl Editor {
                     .child(
                         div()
                             .flex_1()
-                            .border_1()
+                            .border_2()
                             .border_color(colors.border)
                             .rounded_md()
                             .bg(colors.editor_background)
@@ -2779,7 +2779,7 @@ impl Editor {
                 // Inline edit mode: show an editable text field
                 div()
                     .flex_1()
-                    .border_1()
+                    .border_2()
                     .border_color(colors.border)
                     .rounded_md()
                     .bg(colors.editor_background)

@@ -3107,12 +3107,14 @@ async fn test_header_alignment_with_title_bar_and_tabs(cx: &mut TestAppContext) 
                     assert_eq!(header.bottom(), tab.top());
                     match decorations {
                         Decorations::Client { .. } => header.center().y,
-                        Decorations::Server => header.center().y - px(1.),
+                        // Zed Vela: 2px borders shift this header's content box.
+                        Decorations::Server => header.center().y - px(2.),
                     }
                 } else {
                     assert_eq!(header.top(), tab.top());
                     assert_eq!(header.bottom(), tab.bottom());
-                    tab.center().y - px(0.5)
+                    // Zed Vela: the tab's 2px bottom border shifts its content center.
+                    tab.center().y - px(1.)
                 };
                 let expected_top =
                     ((center - search.size.height / 2.) * scale_factor).floor() / scale_factor;
@@ -18444,7 +18446,10 @@ fn window_corners(cx: &mut VisualTestContext) -> WindowCorners {
             .iter()
             .find(|quad| quad.bounds == frame && !quad.border_color.is_transparent())
             .expect("window frame border");
-        let probe_offset = 1.5 * scale_factor;
+        // Probe just inside the window frame border. The frame border is drawn
+        // inside the content, so it scales with
+        // `theme::CLIENT_SIDE_DECORATION_BORDER`.
+        let probe_offset = (theme::CLIENT_SIDE_DECORATION_BORDER.as_f32() + 0.5) * scale_factor;
         let corner = |x: ScaledPixels, y: ScaledPixels, direction_x: f32, direction_y: f32| {
             let probe = point(
                 ScaledPixels(x.0 + direction_x * probe_offset),

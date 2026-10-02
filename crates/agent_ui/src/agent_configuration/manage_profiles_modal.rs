@@ -948,6 +948,9 @@ impl ManageProfilesModal {
 
 impl Render for ManageProfilesModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // `elevation_3` draws a 2px border inside the container's width. Add it
+        // back so embedded 34rem pickers are not clipped on the right.
+        let width = rems(34.).to_pixels(window.rem_size()) + gpui::px(4.);
         let settings = AgentSettings::get_global(cx);
 
         let go_back_item = div()
@@ -984,7 +987,7 @@ impl Render for ManageProfilesModal {
 
         div()
             .elevation_3(cx)
-            .w(rems(34.))
+            .w(width)
             .key_context("ManageProfilesModal")
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.confirm(window, cx)))

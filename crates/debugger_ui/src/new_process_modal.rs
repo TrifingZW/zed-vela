@@ -561,6 +561,9 @@ impl Focusable for NewProcessMode {
 impl Render for NewProcessModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.mode_focus_handle(cx);
+        // `elevation_3` draws a 2px border inside the container's width. Add it
+        // back so the embedded 34rem picker is not clipped on the right.
+        let width = rems(34.).to_pixels(window.rem_size()) + px(4.);
         let task_focus_handle = focus_handle.clone();
         let debug_focus_handle = focus_handle.clone();
         let attach_focus_handle = focus_handle.clone();
@@ -574,7 +577,7 @@ impl Render for NewProcessModal {
                 key_context
             })
             .size_full()
-            .w(rems(34.))
+            .w(width)
             .elevation_3(cx)
             .overflow_hidden()
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| {
@@ -723,7 +726,7 @@ impl Render for NewProcessModal {
                     .p_1p5()
                     .gap_2()
                     .justify_between()
-                    .border_t_1()
+                    .border_t_2()
                     .border_color(cx.theme().colors().border_variant);
                 let secondary_action = menu::SecondaryConfirm.boxed_clone();
                 match self.mode {
@@ -1481,7 +1484,7 @@ impl PickerDelegate for DebugDelegate {
             .w_full()
             .p_1p5()
             .justify_between()
-            .border_t_1()
+            .border_t_2()
             .border_color(cx.theme().colors().border_variant)
             .child({
                 let action = menu::SecondaryConfirm.boxed_clone();

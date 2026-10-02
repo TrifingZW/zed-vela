@@ -435,7 +435,7 @@ impl PickerDelegate for TemplatePickerDelegate {
                 .p_1p5()
                 .gap_1()
                 .justify_start()
-                .border_t_1()
+                .border_t_2()
                 .border_color(cx.theme().colors().border_variant)
                 .child(
                     Button::new("run-action", "Continue")
@@ -632,7 +632,7 @@ impl PickerDelegate for FeaturePickerDelegate {
                 .p_1p5()
                 .gap_1()
                 .justify_start()
-                .border_t_1()
+                .border_t_2()
                 .border_color(cx.theme().colors().border_variant)
                 .child(
                     Button::new("run-action", "Select Feature")
@@ -1398,9 +1398,12 @@ trait StatefulModal: ModalView + EventEmitter<DismissEvent> + Render {
 
     fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let element = self.render_for_state(self.state(), window, cx);
+        // `elevation_3` draws a 2px border inside the container's width. Add it
+        // back so embedded 34rem pickers are not clipped on the right.
+        let width = rems(34.).to_pixels(window.rem_size()) + gpui::px(4.);
         div()
             .elevation_3(cx)
-            .w(rems(34.))
+            .w(width)
             .key_context("ContainerModal")
             .on_action(cx.listener(Self::dismiss))
             .child(element)

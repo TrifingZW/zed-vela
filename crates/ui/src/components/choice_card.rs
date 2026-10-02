@@ -102,7 +102,7 @@ impl ChoiceCard {
                                 bounds,
                                 Corners::all(radius),
                                 background,
-                                Edges::all(px(1.)),
+                                Edges::all(px(2.)),
                                 border_color,
                                 BorderStyle::Solid,
                             ));
@@ -197,7 +197,7 @@ impl RenderOnce for ChoiceCard {
             .items_start()
             .gap_1p5()
             .rounded_sm()
-            .border_1()
+            .border_2()
             .border_color(border_color.opacity(0.5))
             .bg(background)
             .px_2()

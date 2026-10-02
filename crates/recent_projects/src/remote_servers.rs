@@ -324,7 +324,7 @@ impl PickerDelegate for DevContainerPickerDelegate {
                 .p_1p5()
                 .gap_1()
                 .justify_start()
-                .border_t_1()
+                .border_t_2()
                 .border_color(cx.theme().colors().border_variant)
                 .child(
                     Button::new("run-action", "Start Dev Container")
@@ -594,7 +594,7 @@ impl gpui::Render for ProjectPicker {
             })
             .child(
                 div()
-                    .border_t_1()
+                    .border_t_2()
                     .border_color(cx.theme().colors().border_variant)
                     .child(self.picker.clone()),
             )
@@ -1392,7 +1392,7 @@ impl PickerDelegate for RemoteServerPickerDelegate {
                 .w_full()
                 .p_1p5()
                 .justify_end()
-                .border_t_1()
+                .border_t_2()
                 .border_color(cx.theme().colors().border_variant)
                 .child(buttons)
                 .into_any(),
@@ -2513,7 +2513,7 @@ impl RemoteServerProjects {
             .child(
                 div()
                     .p_2()
-                    .border_b_1()
+                    .border_b_2()
                     .border_color(theme.colors().border_variant)
                     .child(state.address_editor.clone()),
             )
@@ -2952,7 +2952,7 @@ impl RemoteServerProjects {
             .child(
                 h_flex()
                     .p_2()
-                    .border_t_1()
+                    .border_t_2()
                     .border_color(cx.theme().colors().border_variant)
                     .child(state.editor.clone()),
             )
@@ -3086,9 +3086,12 @@ impl EventEmitter<DismissEvent> for RemoteServerProjects {}
 
 impl Render for RemoteServerProjects {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // `elevation_3` draws a 2px border inside the container's width. Add it
+        // back so embedded 34rem pickers are not clipped on the right.
+        let width = rems(34.).to_pixels(window.rem_size()) + gpui::px(4.);
         div()
             .elevation_3(cx)
-            .w(rems(34.))
+            .w(width)
             .key_context("RemoteServerModal")
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::confirm))

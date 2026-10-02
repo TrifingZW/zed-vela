@@ -56,7 +56,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
+use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_BORDER, CLIENT_SIDE_DECORATION_ROUNDING};
 use ui::{
     AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider, GradientFade,
     HighlightedLabel, KeyBinding, PopoverMenu, PopoverMenuHandle, ProjectEmptyState, ScrollAxes,
@@ -2480,7 +2480,7 @@ impl Sidebar {
         if is_group_header_after_first {
             v_flex()
                 .w_full()
-                .border_t_1()
+                .border_t_2()
                 .border_color(cx.theme().colors().border)
                 .child(rendered)
                 .into_any_element()
@@ -2597,7 +2597,7 @@ impl Sidebar {
             .pl_2()
             .pr_1p5()
             .justify_between()
-            .border_1()
+            .border_2()
             .border_r_2()
             .map(|this| {
                 if is_focused {
@@ -3555,7 +3555,7 @@ impl Sidebar {
             .left_0()
             .w_full()
             .bg(background)
-            .border_b_1()
+            .border_b_2()
             .border_color(color.border.opacity(0.5))
             .child(header_element)
             .shadow_sm()
@@ -7677,7 +7677,9 @@ impl Sidebar {
             .h(header_height)
             .map(|header| {
                 if !title_bar_visible {
-                    return header.mt_px();
+                    // Zed Vela: align with the tab bar below the 2px workspace
+                    // top border instead of upstream's 1px border.
+                    return header.mt(px(2.));
                 }
                 match window.window_decorations() {
                     // Without projects there's no bottom border to match the title bar's.
@@ -7687,7 +7689,12 @@ impl Sidebar {
                         right_window_controls,
                         no_open_projects,
                     ),
-                    Decorations::Server => header.mt_px().pb_px(),
+                    // Zed Vela: the client-side insets scale with
+                    // `theme::CLIENT_SIDE_DECORATION_BORDER`, which keeps this header's
+                    // bottom border in step with the title bar's. The server case shifts
+                    // the header down by the 2px workspace border and reserves 2px at the
+                    // bottom so its content box matches the client-side one.
+                    Decorations::Server => header.mt(px(2.)).pb(px(2.)),
                 }
             })
             .when(left_window_controls, |this| {
@@ -7705,7 +7712,7 @@ impl Sidebar {
             .when(!right_window_controls, |this| this.pr_1p5())
             .gap_1()
             .when(!no_open_projects, |this| {
-                this.border_b_1()
+                this.border_b_2()
                     .border_color(cx.theme().colors().border)
                     .when(traffic_lights, |this| {
                         this.child(Divider::vertical().color(ui::DividerColor::Border))
@@ -7803,7 +7810,7 @@ impl Sidebar {
                                 h_flex()
                                     .pt_1()
                                     .gap_2()
-                                    .border_t_1()
+                                    .border_t_2()
                                     .border_color(cx.theme().colors().border_variant)
                                     .justify_between()
                                     .child(Label::new("Focus Sidebar"))
@@ -7829,7 +7836,7 @@ impl Sidebar {
             .p_1()
             .gap_1()
             .when(on_right, |this| this.flex_row_reverse())
-            .border_t_1()
+            .border_t_2()
             .border_color(cx.theme().colors().border)
             .child(self.render_sidebar_toggle_button(cx))
             .child(
@@ -8106,7 +8113,7 @@ fn render_import_onboarding_banner(
         .min_w_0()
         .w_full()
         .p_2()
-        .border_t_1()
+        .border_t_2()
         .border_color(cx.theme().colors().border)
         .bg(linear_gradient(
             360.,
@@ -8360,45 +8367,49 @@ impl Render for Sidebar {
                     Decorations::Server => el.h_full().w(self.width),
                     // With client-side decorations the sidebar owns the window
                     // corners on its side, so round them like the title bar and
-                    // status bar do. The sidebar is stretched 1px outwards over
-                    // the window border on untiled edges (with compensating
-                    // padding) so its rounded background lines up exactly with
-                    // the window shape, avoiding a transparent gap in the
-                    // rounded corners.
-                    Decorations::Client { tiling, .. } => el
-                        .absolute()
-                        .top(if tiling.top { px(0.) } else { px(-1.) })
-                        .bottom(if tiling.bottom { px(0.) } else { px(-1.) })
-                        .when(!tiling.top, |el| el.pt_px())
-                        .when(!tiling.bottom, |el| el.pb_px())
-                        .map(|el| {
-                            if on_left {
-                                el.right(px(0.))
-                                    .left(if tiling.left { px(0.) } else { px(-1.) })
-                                    .when(!tiling.left, |el| el.pl(px(1.)))
-                            } else {
-                                el.left(px(0.))
-                                    .right(if tiling.right { px(0.) } else { px(-1.) })
-                                    .when(!tiling.right, |el| el.pr(px(1.)))
-                            }
-                        })
-                        .when(on_left && !(tiling.top || tiling.left), |el| {
-                            el.rounded_tl(CLIENT_SIDE_DECORATION_ROUNDING)
-                        })
-                        .when(on_left && !(tiling.bottom || tiling.left), |el| {
-                            el.rounded_bl(CLIENT_SIDE_DECORATION_ROUNDING)
-                        })
-                        .when(!on_left && !(tiling.top || tiling.right), |el| {
-                            el.rounded_tr(CLIENT_SIDE_DECORATION_ROUNDING)
-                        })
-                        .when(!on_left && !(tiling.bottom || tiling.right), |el| {
-                            el.rounded_br(CLIENT_SIDE_DECORATION_ROUNDING)
-                        }),
+                    // status bar do. The sidebar is stretched outwards over the
+                    // window border on untiled edges (with compensating padding)
+                    // so its rounded background lines up exactly with the window
+                    // shape, avoiding a transparent gap in the rounded corners.
+                    // Zed Vela: use the client-side decoration border width so the
+                    // outward bleed and compensating padding track
+                    // `client_side_decorations`.
+                    Decorations::Client { tiling, .. } => {
+                        let inset = CLIENT_SIDE_DECORATION_BORDER;
+                        el.absolute()
+                            .top(if tiling.top { px(0.) } else { -inset })
+                            .bottom(if tiling.bottom { px(0.) } else { -inset })
+                            .when(!tiling.top, |el| el.pt(inset))
+                            .when(!tiling.bottom, |el| el.pb(inset))
+                            .map(|el| {
+                                if on_left {
+                                    el.right(px(0.))
+                                        .left(if tiling.left { px(0.) } else { -inset })
+                                        .when(!tiling.left, |el| el.pl(inset))
+                                } else {
+                                    el.left(px(0.))
+                                        .right(if tiling.right { px(0.) } else { -inset })
+                                        .when(!tiling.right, |el| el.pr(inset))
+                                }
+                            })
+                            .when(on_left && !(tiling.top || tiling.left), |el| {
+                                el.rounded_tl(CLIENT_SIDE_DECORATION_ROUNDING)
+                            })
+                            .when(on_left && !(tiling.bottom || tiling.left), |el| {
+                                el.rounded_bl(CLIENT_SIDE_DECORATION_ROUNDING)
+                            })
+                            .when(!on_left && !(tiling.top || tiling.right), |el| {
+                                el.rounded_tr(CLIENT_SIDE_DECORATION_ROUNDING)
+                            })
+                            .when(!on_left && !(tiling.bottom || tiling.right), |el| {
+                                el.rounded_br(CLIENT_SIDE_DECORATION_ROUNDING)
+                            })
+                    }
                 }
             })
             .bg(bg)
-            .when(self.side(cx) == SidebarSide::Left, |el| el.border_r_1())
-            .when(self.side(cx) == SidebarSide::Right, |el| el.border_l_1())
+            .when(self.side(cx) == SidebarSide::Left, |el| el.border_r_2())
+            .when(self.side(cx) == SidebarSide::Right, |el| el.border_l_2())
             .border_color(color.border)
             .map(|this| match &self.view {
                 SidebarView::ThreadList => this

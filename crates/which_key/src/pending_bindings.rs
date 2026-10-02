@@ -218,8 +218,8 @@ impl RenderOnce for PendingBindings {
             .chain([SharedString::from(HEADER_LABEL)])
             .map(|text| Self::label_width(text, window, cx))
             .fold(px(0.), Pixels::max);
-        // `px_2` on both sides, the `gap_2` between columns, and the panel's 1px borders.
-        let horizontal_chrome = rems(1.5).to_pixels(rem_size) + px(2.);
+        // `px_2` on both sides, the `gap_2` between columns, and the panel's 2px borders.
+        let horizontal_chrome = rems(1.5).to_pixels(rem_size) + px(4.);
         let key_column_limit = (self.max_width - horizontal_chrome - widest_label)
             .max(MIN_KEY_COLUMN_WIDTH.to_pixels(rem_size))
             .min(MAX_KEY_COLUMN_WIDTH.to_pixels(rem_size));

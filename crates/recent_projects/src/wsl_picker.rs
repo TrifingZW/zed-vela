@@ -283,12 +283,15 @@ impl Focusable for WslOpenModal {
 impl EventEmitter<DismissEvent> for WslOpenModal {}
 
 impl Render for WslOpenModal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
+        // `elevation_3` draws a 2px border inside the container's width. Add it
+        // back so the embedded 34rem picker is not clipped on the right.
+        let width = rems(34.).to_pixels(window.rem_size()) + gpui::px(4.);
         div()
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .on_action(cx.listener(Self::cancel))
             .elevation_3(cx)
-            .w(rems(34.))
+            .w(width)
             .flex_1()
             .overflow_hidden()
             .child(self.picker.clone())

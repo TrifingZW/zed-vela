@@ -180,7 +180,7 @@ impl OpenPathDelegate {
                     .p_1p5()
                     .gap_1()
                     .justify_end()
-                    .border_t_1()
+                    .border_t_2()
                     .border_color(cx.theme().colors().border_variant)
                     .child(
                         Button::new("open_secondary", secondary_label)

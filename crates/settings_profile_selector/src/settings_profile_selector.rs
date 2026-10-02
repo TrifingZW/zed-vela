@@ -342,7 +342,7 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
             h_flex()
                 .w_full()
                 .p_1p5()
-                .border_t_1()
+                .border_t_2()
                 .border_color(cx.theme().colors().border_variant)
                 .child(
                     Button::new("settings-profile-preview", "Preview")

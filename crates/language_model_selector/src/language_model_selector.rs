@@ -16,7 +16,7 @@ use picker::popover_menu::PickerPopoverMenu;
 use picker::{Picker, PickerDelegate};
 use settings::Settings;
 use ui::{PopoverMenuHandle, Tooltip, prelude::*};
-use zed_actions::agent::OpenSettings;
+use zed_actions::agent::ConfigureModels;
 
 mod favorite_models;
 mod model_selector_components;
@@ -565,7 +565,12 @@ impl PickerDelegate for LanguageModelPickerDelegate {
             return None;
         }
 
-        Some(ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle).into_any_element())
+        // Zed Vela: open the Configure Models dialog instead of the LLM Providers
+        // settings page.
+        Some(
+            ModelSelectorFooter::new(ConfigureModels.boxed_clone(), focus_handle)
+                .into_any_element(),
+        )
     }
 }
 

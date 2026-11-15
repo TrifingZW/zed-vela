@@ -4470,6 +4470,9 @@ impl AcpThread {
         if node == old_active {
             return Ok(());
         }
+        let Some(session_truncate) = self.connection.truncate(self.session_id(), cx) else {
+            bail!("The agent session cannot switch branches");
+        };
         self.flush_streaming_text(cx);
 
         let old_path = self.conversation_tree.path_to(old_active);
@@ -4480,9 +4483,14 @@ impl AcpThread {
             .materialize(node, &mut self.entries)?;
         self.had_error = false;
         self.local_execution_error = None;
-        if let Some(session_truncate) = self.connection.truncate(self.session_id(), cx) {
-            self.spawn_branch_sync(session_truncate, old_segments, new_path, cx);
-        }
+        self.spawn_branch_sync(
+            session_truncate,
+            old_segments,
+            new_path,
+            Some(old_active),
+            None,
+            cx,
+        );
         cx.emit(AcpThreadEvent::ConversationTreeChanged {
             transcript_reset: true,
         });
@@ -4495,11 +4503,18 @@ impl AcpThread {
     /// run only after the caller has released the entity lease. Prompts are
     /// rejected while it is in flight so a message cannot be appended to the
     /// branch being replaced.
+    ///
+    /// `rollback_to` restores the visible branch when synchronization fails, so
+    /// the tree never claims a branch the agent session did not accept.
+    /// `remove_after_sync` deletes a branch that was active when the switch was
+    /// requested; deletion is deferred until the session matches its parent.
     fn spawn_branch_sync(
         &mut self,
         session_truncate: Rc<dyn AgentSessionTruncate>,
         old_segments: Vec<(ConversationNodeId, Option<ClientUserMessageId>)>,
         new_path: Vec<ConversationNodeId>,
+        rollback_to: Option<ConversationNodeId>,
+        remove_after_sync: Option<ConversationNodeId>,
         cx: &mut Context<Self>,
     ) {
         self.conversation_tree_switching = true;
@@ -4511,11 +4526,21 @@ impl AcpThread {
                 return;
             };
             thread.update(cx, |thread, cx| {
-                thread.conversation_tree_switching = false;
+                let mut transcript_reset = false;
                 if let Err(error) = result {
                     log::error!(
                         "failed to apply the selected conversation branch to the agent session: {error:#}"
                     );
+                    if let Some(rollback_to) = rollback_to
+                        && thread.conversation_tree.node(rollback_to).is_some()
+                        && let Err(error) = thread
+                            .conversation_tree
+                            .materialize(rollback_to, &mut thread.entries)
+                    {
+                        log::error!("failed to roll back the conversation branch: {error:#}");
+                    }
+                    thread.conversation_tree_switching = false;
+                    transcript_reset = true;
                     thread.push_notice(
                         acp_v2::Notice::new(
                             acp_v2::NoticeSeverity::Error,
@@ -4524,19 +4549,60 @@ impl AcpThread {
                         .description(format!("{error:#}")),
                         cx,
                     );
+                    cx.emit(AcpThreadEvent::ConversationTreeChanged { transcript_reset });
                 } else {
+                    if let Some(node) = remove_after_sync {
+                        if thread.conversation_tree.node(node).is_none() {
+                            // Switching to the parent may already have pruned an
+                            // empty awaiting branch.
+                        } else {
+                            match thread.conversation_tree.remove_branch(node, &mut thread.entries) {
+                                Ok(removed) => {
+                                    transcript_reset = removed.active_removed;
+                                    thread.retire_terminals(removed.entries, cx);
+                                }
+                                Err(error) => {
+                                    log::error!(
+                                        "failed to remove the conversation branch: {error:#}"
+                                    );
+                                    thread.push_notice(
+                                        acp_v2::Notice::new(
+                                            acp_v2::NoticeSeverity::Error,
+                                            "Conversation branch could not be removed",
+                                        )
+                                        .description(format!("{error:#}")),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    thread.conversation_tree_switching = false;
                     // The tree now matches the synchronized session. Observers
                     // skipped persisting it while the switch was in flight, so
                     // publish it now that the two agree.
-                    cx.emit(AcpThreadEvent::ConversationTreeChanged {
-                        transcript_reset: false,
-                    });
+                    cx.emit(AcpThreadEvent::ConversationTreeChanged { transcript_reset });
                 }
                 cx.emit(AcpThreadEvent::StatusChanged);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn retire_terminals(&mut self, entries: Vec<AgentThreadEntry>, cx: &mut Context<Self>) {
+        let terminals_to_remove: Vec<acp_v2::TerminalId> = entries
+            .iter()
+            .flat_map(|entry| entry.terminals())
+            .filter_map(|terminal| terminal.read(cx).id().clone().into())
+            .collect();
+        for terminal_id in terminals_to_remove {
+            if let Some(terminal) = self.terminals.remove(&terminal_id) {
+                terminal.update(cx, |terminal, cx| {
+                    terminal.kill(cx);
+                });
+            }
+        }
     }
 
     /// Whether the agent session is still catching up with a branch switch.
@@ -4567,45 +4633,55 @@ impl AcpThread {
         self.ensure_conversation_tree_switch_allowed()?;
         self.flush_streaming_text(cx);
 
-        let old_path = self
+        let old_active = self.conversation_tree.active_node();
+        let old_path = self.conversation_tree.path_to(old_active);
+        if old_path.first() == Some(&node) {
+            bail!("The main conversation node cannot be removed");
+        }
+        let old_segments = self.live_path_segments(&old_path);
+        let active_removed = old_path.contains(&node);
+
+        if !active_removed {
+            let removed = self
+                .conversation_tree
+                .remove_branch(node, &mut self.entries)?;
+            self.retire_terminals(removed.entries, cx);
+            cx.emit(AcpThreadEvent::ConversationTreeChanged {
+                transcript_reset: false,
+            });
+            cx.notify();
+            return Ok(());
+        }
+
+        // Switch to the surviving parent first and delete the branch only after
+        // the agent session accepts the switch. A failed switch can then restore
+        // the branch and keeps its terminals alive.
+        let Some(session_truncate) = self.connection.truncate(self.session_id(), cx) else {
+            bail!("The agent session cannot switch branches");
+        };
+        let fallback = self
+            .conversation_tree
+            .node(node)
+            .and_then(|node| node.parent())
+            .context("Conversation branch not found")?;
+        self.conversation_tree
+            .materialize(fallback, &mut self.entries)?;
+        self.had_error = false;
+        self.local_execution_error = None;
+        let new_path = self
             .conversation_tree
             .path_to(self.conversation_tree.active_node());
-        let old_segments = self.live_path_segments(&old_path);
-
-        let removed = self
-            .conversation_tree
-            .remove_branch(node, &mut self.entries)?;
-        // Removed branches can own running terminals. Drop them the same way
-        // `rewind` does, otherwise the shells outlive the conversation that
-        // started them.
-        let terminals_to_remove: Vec<acp_v2::TerminalId> = removed
-            .entries
-            .iter()
-            .flat_map(|entry| entry.terminals())
-            .filter_map(|terminal| terminal.read(cx).id().clone().into())
-            .collect();
-        for terminal_id in terminals_to_remove {
-            if let Some(terminal) = self.terminals.remove(&terminal_id) {
-                terminal.update(cx, |terminal, cx| {
-                    terminal.kill(cx);
-                });
-            }
-        }
-        let active_removed = removed.active_removed;
-
-        if active_removed {
-            self.had_error = false;
-            self.local_execution_error = None;
-            if let Some(session_truncate) = self.connection.truncate(self.session_id(), cx) {
-                let new_path = self
-                    .conversation_tree
-                    .path_to(self.conversation_tree.active_node());
-                self.spawn_branch_sync(session_truncate, old_segments, new_path, cx);
-            }
-        }
+        self.spawn_branch_sync(
+            session_truncate,
+            old_segments,
+            new_path,
+            Some(old_active),
+            Some(node),
+            cx,
+        );
 
         cx.emit(AcpThreadEvent::ConversationTreeChanged {
-            transcript_reset: active_removed,
+            transcript_reset: true,
         });
         cx.notify();
         Ok(())
@@ -4632,7 +4708,10 @@ impl AcpThread {
     /// Moves the replayed entries of the current restore segment into their
     /// node, so they are archived as an inactive branch. The transcript holds
     /// only the segment that was just replayed.
-    pub fn store_active_conversation_entries(&mut self) {
+    pub fn store_active_conversation_entries(&mut self, cx: &mut Context<Self>) {
+        // Deferred streaming text targets an index in `entries`; storing the
+        // segment moves those entries into the tree, so reveal it first.
+        self.flush_streaming_text(cx);
         self.conversation_tree
             .store_restored_segment(&mut self.entries);
     }
@@ -4651,6 +4730,7 @@ impl AcpThread {
     /// Completes a tree restoration and notifies observers that the whole
     /// transcript was rebuilt.
     pub fn finish_conversation_tree_restore(&mut self, cx: &mut Context<Self>) {
+        self.flush_streaming_text(cx);
         self.restoring_conversation_segment = false;
         cx.emit(AcpThreadEvent::ConversationTreeChanged {
             transcript_reset: true,
@@ -4688,7 +4768,10 @@ impl AcpThread {
                     .map(|label| label.to_string())
                     .unwrap_or_else(|| "Main".to_string()),
                 awaiting_user_message: node.is_awaiting_user_message(),
-                start_client_id: start_client_ids.get(&id).cloned(),
+                start_client_id: start_client_ids
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| self.conversation_tree.stored_start_client_id(id)),
             })
             .collect();
         Some(SerializedConversationTree {
@@ -4734,6 +4817,9 @@ impl AcpThread {
         }
         if self.conversation_tree_switching {
             bail!("Wait for the branch switch to finish");
+        }
+        if self.has_unsettled_submissions() {
+            bail!("Wait for pending messages to settle before switching branches");
         }
         match self.status() {
             ThreadStatus::Idle => Ok(()),
@@ -8824,11 +8910,18 @@ impl AcpThread {
         client_id: ClientUserMessageId,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if self.conversation_tree_switching {
+            return Task::ready(Err(anyhow!("Wait for the branch switch to finish")));
+        }
         let Some(truncate) = self.connection.truncate(self.session_id(), cx) else {
             return Task::ready(Err(anyhow!("not supported")));
         };
 
         self.flush_streaming_text(cx);
+        if self.user_message_mut(&client_id).is_none() {
+            return Task::ready(Err(anyhow!("Message not found")));
+        }
+        self.conversation_tree_switching = true;
         let telemetry = ActionLogTelemetry::from(&*self);
         // For agents that can restore branches, the rewound turn is preserved
         // with its messages archived per node, so switching back restores it;
@@ -8844,42 +8937,71 @@ impl AcpThread {
                 .path_to(self.conversation_tree.active_node()),
         );
         cx.spawn(async move |this, cx| {
-            cx.update(|cx| truncate.run_preserving_branch(client_id.clone(), &old_segments, cx))
-                .await?;
-            this.update(cx, |this, cx| {
-                this.flush_streaming_text(cx);
-                if let Some((ix, _)) = this.user_message_mut(&client_id) {
-                    // Collect all terminals from entries that will be removed
-                    let terminals_to_remove: Vec<acp_v2::TerminalId> = this.entries[ix..]
-                        .iter()
-                        .flat_map(|entry| entry.terminals())
-                        .filter_map(|terminal| terminal.read(cx).id().clone().into())
-                        .collect();
-
-                    let range = ix..this.entries.len();
-                    let branch_preserved = this.truncate_entries_with_mode(ix, mode, cx);
-                    cx.emit(AcpThreadEvent::EntriesRemoved(range));
-
-                    // Kill and remove the terminals unless the rollback archived
-                    // them as a conversation branch; switching back must keep
-                    // those terminals alive.
-                    if !branch_preserved {
-                        for terminal_id in terminals_to_remove {
-                            if let Some(terminal) = this.terminals.remove(&terminal_id) {
-                                terminal.update(cx, |terminal, cx| {
-                                    terminal.kill(cx);
-                                });
-                            }
-                        }
-                    }
-                }
-                this.action_log().update(cx, |action_log, cx| {
-                    action_log.reject_all_edits(Some(telemetry), cx)
+            let truncation_result = cx
+                .update(|cx| truncate.run_preserving_branch(client_id.clone(), &old_segments, cx))
+                .await;
+            if let Err(error) = truncation_result {
+                this.update(cx, |this, _cx| {
+                    this.conversation_tree_switching = false;
                 })
-            })?
-            .await;
+                .log_err();
+                return Err(error);
+            }
+
+            let action_log_task = this.update(cx, |this, cx| -> Result<_> {
+                this.flush_streaming_text(cx);
+                let Some((ix, _)) = this.user_message_mut(&client_id) else {
+                    this.conversation_tree_switching = false;
+                    return Err(anyhow!("Message not found after rewinding"));
+                };
+
+                // Collect all terminals from entries that will be removed
+                let terminals_to_remove: Vec<acp_v2::TerminalId> = this.entries[ix..]
+                    .iter()
+                    .flat_map(|entry| entry.terminals())
+                    .filter_map(|terminal| terminal.read(cx).id().clone().into())
+                    .collect();
+
+                let range = ix..this.entries.len();
+                let branch_preserved = this.truncate_entries_with_mode(ix, mode, cx);
+                cx.emit(AcpThreadEvent::EntriesRemoved(range));
+
+                // Kill and remove the terminals unless the rollback archived
+                // them as a conversation branch; switching back must keep
+                // those terminals alive.
+                if !branch_preserved {
+                    this.retire_terminals_from_ids(terminals_to_remove, cx);
+                }
+
+                this.conversation_tree_switching = false;
+                // Publish the truncated tree now that synchronization is done,
+                // so persistence sees the matching messages and tree.
+                cx.emit(AcpThreadEvent::ConversationTreeChanged {
+                    transcript_reset: false,
+                });
+                cx.notify();
+
+                Ok(this.action_log().update(cx, |action_log, cx| {
+                    action_log.reject_all_edits(Some(telemetry), cx)
+                }))
+            })??;
+            action_log_task.await;
             Ok(())
         })
+    }
+
+    fn retire_terminals_from_ids(
+        &mut self,
+        terminals_to_remove: Vec<acp_v2::TerminalId>,
+        cx: &mut Context<Self>,
+    ) {
+        for terminal_id in terminals_to_remove {
+            if let Some(terminal) = self.terminals.remove(&terminal_id) {
+                terminal.update(cx, |terminal, cx| {
+                    terminal.kill(cx);
+                });
+            }
+        }
     }
 
     fn last_user_message(&mut self) -> Option<(usize, &mut UserMessage)> {
@@ -21264,7 +21386,7 @@ mod tests {
                     cx,
                 )
                 .expect("replayed injected context");
-            thread.store_active_conversation_entries();
+            thread.store_active_conversation_entries(cx);
 
             assert!(thread.begin_conversation_node_replay(ConversationNodeId::from_u64(2)));
             thread

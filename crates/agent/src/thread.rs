@@ -2161,19 +2161,84 @@ impl Thread {
         tree: Option<SerializedConversationTree>,
     ) {
         self.conversation_tree_snapshot = tree;
+        self.reconcile_archived_branch_starts();
         self.prune_archived_branches();
+    }
+
+    /// A rewind that falls inside a node creates a child branch from that node's
+    /// stored suffix. The native thread archived the parent's full segment, so
+    /// split that archive at the child's start message; otherwise the new branch
+    /// would be persisted empty and disappear on the next restart.
+    fn reconcile_archived_branch_starts(&mut self) {
+        let Some(snapshot) = self.conversation_tree_snapshot.as_ref() else {
+            return;
+        };
+        let active_path = Self::conversation_tree_active_path(&snapshot.nodes, snapshot.active);
+        let specs: Vec<(ConversationNodeId, ConversationNodeId, ClientUserMessageId)> = snapshot
+            .nodes
+            .iter()
+            .filter(|node| !active_path.contains(&node.id))
+            .filter_map(|node| {
+                let parent = ConversationNodeId::from_u64(node.parent?);
+                let start = node.start_client_id.clone()?;
+                Some((ConversationNodeId::from_u64(node.id), parent, start))
+            })
+            .filter(|(id, _, _)| !self.archived_branch_messages.contains_key(id))
+            .collect();
+
+        for (id, parent, start) in specs {
+            let Some(parent_messages) = self.archived_branch_messages.get_mut(&parent) else {
+                continue;
+            };
+            let Some(position) = parent_messages.iter().position(|message| {
+                matches!(
+                    &**message,
+                    Message::User(message) if message.id == start
+                )
+            }) else {
+                log::warn!(
+                    "could not split the archived parent segment for conversation branch {id:?}"
+                );
+                continue;
+            };
+            let suffix = parent_messages.split_off(position);
+            self.archived_branch_messages.insert(id, suffix);
+        }
     }
 
     /// Drops archived messages of branches that no longer exist in the tree.
     fn prune_archived_branches(&mut self) {
-        let Some(snapshot) = self.conversation_tree_snapshot.as_ref() else {
-            // Without a tree there are no inactive branches left to archive.
-            self.archived_branch_messages.clear();
-            return;
+        let nodes: HashSet<u64> = match self.conversation_tree_snapshot.as_ref() {
+            Some(snapshot) => snapshot.nodes.iter().map(|node| node.id).collect(),
+            None => HashSet::default(),
         };
-        let nodes: HashSet<u64> = snapshot.nodes.iter().map(|node| node.id).collect();
+        let removed_messages = self
+            .archived_branch_messages
+            .iter()
+            .filter(|(id, _)| !nodes.contains(&id.as_u64()))
+            .flat_map(|(_, messages)| messages.iter().cloned())
+            .collect::<Vec<_>>();
         self.archived_branch_messages
             .retain(|id, _| nodes.contains(&id.as_u64()));
+        let retained_message_ids: HashSet<ClientUserMessageId> = self
+            .messages
+            .iter()
+            .chain(self.archived_branch_messages.values().flatten())
+            .filter_map(|message| match &**message {
+                Message::User(user) => Some(user.id.clone()),
+                Message::Agent(_) | Message::Resume | Message::Compaction(_) => None,
+            })
+            .collect();
+        // Token usage belongs to the branch that produced it. Keeping entries
+        // for deleted branches would grow the persisted map indefinitely, but a
+        // reused message id must not lose usage retained by another branch.
+        for message in removed_messages {
+            if let Message::User(user) = &*message
+                && !retained_message_ids.contains(&user.id)
+            {
+                self.request_token_usage.remove(&user.id);
+            }
+        }
     }
 
     /// Persists the conversation tree: the structure from the snapshot, plus
@@ -2197,11 +2262,28 @@ impl Thread {
                 )
             })
             .collect();
-        let live: HashMap<ConversationNodeId, Vec<Arc<Message>>> = self
-            .live_segment_ranges(&spec)?
-            .into_iter()
-            .map(|(node, start, end)| (node, self.messages[start..end].to_vec()))
-            .collect();
+        let live: HashMap<ConversationNodeId, Vec<Arc<Message>>> =
+            match self.live_segment_ranges(&spec) {
+                Some(ranges) => ranges
+                    .into_iter()
+                    .map(|(node, start, end)| (node, self.messages[start..end].to_vec()))
+                    .collect(),
+                None => {
+                    // Keep the tree and the archived branches even when the live
+                    // transcript cannot be split at every saved boundary. Put the
+                    // whole live history on the active node so reopening the
+                    // thread still shows all messages; the alternative is
+                    // silently dropping every branch from the database.
+                    log::error!(
+                        "failed to split the live transcript for conversation branch persistence"
+                    );
+                    let mut live = HashMap::default();
+                    if let Some(active) = active_path.last().copied() {
+                        live.insert(ConversationNodeId::from_u64(active), self.messages.clone());
+                    }
+                    live
+                }
+            };
         let branches = snapshot
             .nodes
             .iter()

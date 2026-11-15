@@ -1933,8 +1933,8 @@ impl NativeAgent {
                             .await
                             .map_err(Arc::new)?;
                             if !segment.on_active_path {
-                                acp_thread.update(cx, |acp_thread, _cx| {
-                                    acp_thread.store_active_conversation_entries();
+                                acp_thread.update(cx, |acp_thread, cx| {
+                                    acp_thread.store_active_conversation_entries(cx);
                                 });
                             }
                             // Replaying an empty segment (e.g. the root) would
@@ -2064,6 +2064,13 @@ impl NativeAgent {
         let Some(session) = self.sessions.get(&id) else {
             return;
         };
+        if session
+            .acp_thread
+            .upgrade()
+            .is_some_and(|acp_thread| acp_thread.read(cx).is_switching_conversation_branch())
+        {
+            return;
+        }
         if session.can_skip_save_while_streaming(cx) {
             return;
         }

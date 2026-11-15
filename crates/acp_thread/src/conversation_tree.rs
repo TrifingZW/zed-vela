@@ -84,10 +84,11 @@ pub struct SerializedConversationTree {
     pub nodes: Vec<SerializedConversationNode>,
 }
 
-/// A single serialized node. `start_client_id` is only meaningful for nodes on
-/// the active path: it is the client message id that starts the node's segment
-/// in the linear transcript, used by the agent to split its live messages per
-/// node when persisting.
+/// A single serialized node. `start_client_id` is the client message id that
+/// starts the node's segment in the linear transcript. Active-path nodes read it
+/// from the live transcript; inactive nodes read it from their archived entries,
+/// so the native thread can split a parent's archived segment when a rewind
+/// creates a child branch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SerializedConversationNode {
     pub id: u64,
@@ -189,6 +190,21 @@ impl ConversationTree {
 
     pub(crate) fn label(&self, id: ConversationNodeId) -> Option<&SharedString> {
         self.nodes.get(&id).map(|node| &node.label)
+    }
+
+    /// The client message id that starts an archived node's stored segment.
+    /// Active-path nodes keep their entries in the transcript instead, so this
+    /// is only used for inactive branches when serializing the tree.
+    pub(crate) fn stored_start_client_id(
+        &self,
+        id: ConversationNodeId,
+    ) -> Option<ClientUserMessageId> {
+        self.nodes
+            .get(&id)?
+            .stored_entries
+            .first()?
+            .user_message()
+            .and_then(|message| message.client_id.clone())
     }
 
     pub(crate) fn path_to(&self, id: ConversationNodeId) -> Vec<ConversationNodeId> {
@@ -448,13 +464,46 @@ impl ConversationTree {
             if let Some((id, keep, position)) = truncate_inside
                 && let Some(node) = self.nodes.get_mut(&id)
             {
-                node.stored_entries.truncate(keep);
+                // Keep the prefix in the node and, when preserving, move the
+                // suffix into a child branch. The child's path starts at this
+                // node, so switching to it restores the full turn up to the old
+                // boundary instead of losing the truncated part.
+                let suffix = if keep < node.stored_entries.len() {
+                    node.stored_entries.split_off(keep)
+                } else {
+                    Vec::new()
+                };
+                let suffix_label = SharedString::from(format!("{} (continued)", node.label));
                 node.entry_count = keep;
                 self.active = if keep == 0 && position > 0 {
                     path[position - 1]
                 } else {
                     id
                 };
+
+                if mode == ConversationTruncation::Preserve && !suffix.is_empty() {
+                    let suffix_len = suffix.len();
+                    match self.create_branch(id, suffix_label) {
+                        Ok(branch) => {
+                            if let Some(branch_node) = self.nodes.get_mut(&branch) {
+                                branch_node.entry_count = suffix_len;
+                                branch_node.stored_entries = suffix;
+                                branch_node.awaiting_user_message = false;
+                            }
+                        }
+                        Err(error) => {
+                            log::error!(
+                                "failed to archive the truncated conversation suffix: {error:#}"
+                            );
+                            if let Some(node) = self.nodes.get_mut(&id) {
+                                node.entry_count = node.entry_count.saturating_add(suffix_len);
+                                node.stored_entries.extend(suffix);
+                            }
+                            self.load_active_path(entries);
+                            return false;
+                        }
+                    }
+                }
             }
         }
 
@@ -475,6 +524,7 @@ impl ConversationTree {
                 let keep = boundary.saturating_sub(offset);
                 if let Some(node) = self.nodes.get_mut(id) {
                     node.entry_count = keep;
+                    node.stored_entries.truncate(keep);
                 }
                 active_index = Some(if keep == 0 && position > 0 {
                     position - 1
@@ -810,6 +860,34 @@ mod tests {
         tree.materialize(second, &mut entries)
             .expect("archived branch is still addressable");
         assert_eq!(entry_ids(&entries), vec!["a1", "b1"]);
+    }
+
+    #[test]
+    fn truncating_inside_a_node_preserves_the_suffix_as_a_child_branch() {
+        let mut tree = ConversationTree::new();
+        let mut entries = Vec::new();
+
+        tree.begin_user_turn("First".into());
+        for id in ["a1", "a2", "a3", "a4"] {
+            entries.push(entry(id));
+            tree.record_entry_push();
+        }
+        let first = tree.active_node();
+
+        assert!(tree.truncate_active_path(2, &mut entries, ConversationTruncation::Preserve));
+        assert_eq!(entry_ids(&entries), vec!["a1", "a2"]);
+        assert_eq!(tree.active_node(), first);
+        assert_eq!(tree.entry_count(first), 2);
+
+        let suffix = tree
+            .node(first)
+            .and_then(|node| node.children.first().copied())
+            .expect("suffix branch");
+        assert_eq!(tree.entry_count(suffix), 2);
+
+        tree.materialize(suffix, &mut entries)
+            .expect("materialized suffix branch");
+        assert_eq!(entry_ids(&entries), vec!["a1", "a2", "a3", "a4"]);
     }
 
     #[test]

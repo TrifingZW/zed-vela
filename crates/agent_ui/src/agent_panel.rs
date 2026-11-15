@@ -4544,18 +4544,29 @@ impl AgentPanel {
         self.serialize(cx);
     }
 
+    fn branch_graph_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
+        let conversation_view = self.active_conversation_view()?;
+        let thread_view = conversation_view.read(cx).active_thread()?.clone();
+        let thread_view = thread_view.read(cx);
+        // Subagent sessions are linear children of the root conversation; their
+        // toolbar must not expose the root's branch graph.
+        if thread_view.parent_session_id.is_some() {
+            return None;
+        }
+        Some(thread_view.thread.clone())
+    }
+
     fn refresh_branch_graph_observation(&mut self, cx: &mut Context<Self>) {
         // A deployed node menu belongs to the thread it was opened on.
         self.branch_graph_menu_candidate = None;
         self.branch_graph_context_menu = None;
+        self.branch_graph_error = None;
         if !self.branch_graph_open {
             self._branch_graph_observation = None;
             self.branch_graph_layout = None;
             return;
         }
-        let thread = self
-            .active_conversation_view()
-            .and_then(|view| view.read(cx).root_thread(cx));
+        let thread = self.branch_graph_thread(cx);
         // ACP agents cannot restore branches, so the graph closes instead of
         // showing a transcript that cannot be switched within.
         if !thread
@@ -6408,8 +6419,7 @@ impl AgentPanel {
             // ACP agents cannot restore branches, so the branch graph is only
             // offered for threads whose agent supports them.
             let thread_supports_branches = self
-                .active_conversation_view()
-                .and_then(|conversation_view| conversation_view.read(cx).root_thread(cx))
+                .branch_graph_thread(cx)
                 .is_some_and(|thread| thread.read(cx).supports_conversation_branches());
 
             base_container
@@ -6489,7 +6499,7 @@ impl AgentPanel {
             return None;
         }
 
-        let thread = self.active_conversation_view()?.read(cx).root_thread(cx)?;
+        let thread = self.branch_graph_thread(cx)?;
         if !thread.read(cx).supports_conversation_branches() {
             return None;
         }
@@ -6982,10 +6992,7 @@ impl AgentPanel {
         let Some(bounds) = self.branch_graph_viewport_bounds.get() else {
             return;
         };
-        let Some(thread) = self
-            .active_conversation_view()
-            .and_then(|view| view.read(cx).root_thread(cx))
-        else {
+        let Some(thread) = self.branch_graph_thread(cx) else {
             return;
         };
         let (branches, active_id) = {
@@ -7143,7 +7150,9 @@ impl AgentPanel {
         let answer = window.prompt(
             PromptLevel::Warning,
             &message,
-            Some("This removes the archived messages and cannot be undone."),
+            Some(
+                "This removes the archived messages and cannot be undone. File edits already applied by the branch are kept.",
+            ),
             &["Delete", "Cancel"],
             cx,
         );

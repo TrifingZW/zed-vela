@@ -15,6 +15,7 @@ pub struct FakeCredentials {
     pub keys: HashMap<String, Vec<u8>>,
     pub reads: Vec<String>,
     pub fail_reads: bool,
+    pub fail_writes: bool,
 
     delayed_reads: HashMap<String, oneshot::Receiver<()>>,
     delayed_mutation: Option<oneshot::Receiver<()>>,
@@ -97,10 +98,11 @@ impl CredentialsProvider for FakeCredentialsProvider {
             if let Some(delayed_mutation) = delayed_mutation {
                 delayed_mutation.await?;
             }
-            self.state
-                .lock()
-                .keys
-                .insert(url.to_string(), password.to_vec());
+            let mut state = self.state.lock();
+            if state.fail_writes {
+                return Err(anyhow!("keyring unavailable"));
+            }
+            state.keys.insert(url.to_string(), password.to_vec());
             Ok(())
         }
         .boxed_local()

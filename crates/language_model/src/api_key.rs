@@ -195,17 +195,15 @@ impl ApiKeyState {
             if let Some(key) = &key {
                 provider
                     .write_credentials(&credentials_key, "Bearer", key.as_bytes(), cx)
-                    .await
-                    .log_err();
+                    .await?;
             } else {
-                provider
-                    .delete_credentials(&credentials_key, cx)
-                    .await
-                    .log_err();
+                provider.delete_credentials(&credentials_key, cx).await?;
                 if let Some(legacy_url) = &legacy_url {
                     provider.delete_credentials(legacy_url, cx).await.log_err();
                 }
             }
+            // The new key is safely stored (or the requested key is gone), so
+            // cleaning up the previous URL's scoped entry is best-effort.
             if let Some(previous_credentials_key) = &previous_credentials_key
                 && previous_credentials_key.as_str() != credentials_key.as_str()
             {
@@ -228,7 +226,8 @@ impl ApiKeyState {
                     None => LoadStatus::NotPresent,
                 };
                 cx.notify();
-            })
+            })?;
+            Ok(())
         })
     }
 
@@ -689,6 +688,62 @@ mod tests {
             Some(b"legacy-key".as_slice())
         );
         provider.assert_reads(&[scoped_key.as_str(), URL]);
+    }
+
+    #[gpui::test]
+    async fn failed_key_write_keeps_the_previous_key(cx: &mut TestAppContext) {
+        let provider = Arc::new(FakeCredentialsProvider::default());
+        let url = SharedString::from(URL);
+        let scoped_key = format!("zed-llm-provider:{}:{SCOPE}:{URL}", SCOPE.len());
+        provider
+            .state
+            .lock()
+            .keys
+            .insert(URL.to_string(), b"old-key".to_vec());
+        let state = new_state(Some(SCOPE), cx);
+        state
+            .update(cx, |state, cx| {
+                state.load_if_needed(url.clone(), |state| state, provider.clone(), cx)
+            })
+            .await
+            .expect("initial load");
+        assert_eq!(
+            provider
+                .state
+                .lock()
+                .keys
+                .get(&scoped_key)
+                .map(Vec::as_slice),
+            Some(b"old-key".as_slice())
+        );
+
+        provider.state.lock().fail_writes = true;
+        let result = state
+            .update(cx, |state, cx| {
+                state.store(
+                    url.clone(),
+                    Some("new-key".into()),
+                    |state| state,
+                    provider.clone(),
+                    cx,
+                )
+            })
+            .await;
+        assert!(result.is_err(), "the failed write must be reported");
+        assert_eq!(
+            provider
+                .state
+                .lock()
+                .keys
+                .get(&scoped_key)
+                .map(Vec::as_slice),
+            Some(b"old-key".as_slice()),
+            "a failed write must not delete the previous key"
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.key(URL)).as_deref(),
+            Some("old-key")
+        );
     }
 
     #[gpui::test]

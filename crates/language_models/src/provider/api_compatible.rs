@@ -39,6 +39,16 @@ pub struct FetchedModel {
 /// the request is in flight, so hanging here would strand the user.
 const MODEL_LIST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Headers the model-list request writes itself. Keep this in sync with the
+/// configure dialog's custom-header validation.
+const RESERVED_CUSTOM_HEADERS: &[&str] = &[
+    "authorization",
+    "content-type",
+    "accept",
+    "x-api-key",
+    "anthropic-version",
+];
+
 /// Fetches the model list advertised by a compatible provider's API.
 ///
 /// Model-list endpoints usually expose only identifiers and display names, so
@@ -71,22 +81,16 @@ pub async fn fetch_models(
 
     // Custom headers are appended to the request, so a custom `Authorization`
     // would sit next to the managed one. Drop the headers this request owns and
-    // let the flavor-specific values below provide them.
-    let reserved_header_names: &[&str] = match flavor {
-        CompatibleProviderFlavor::OpenAi => &["authorization", "content-type", "accept"],
-        CompatibleProviderFlavor::Anthropic => &[
-            "authorization",
-            "content-type",
-            "accept",
-            "x-api-key",
-            "anthropic-version",
-            "anthropic-beta",
-        ],
-    };
+    // let the flavor-specific values below provide them. `anthropic-beta` is
+    // intentionally left available for providers that require it.
     let custom_headers = CustomHeaders::new(
         custom_headers
             .iter()
-            .filter(|(name, _)| !reserved_header_names.contains(&name.as_str()))
+            .filter(|(name, _)| {
+                !RESERVED_CUSTOM_HEADERS
+                    .iter()
+                    .any(|reserved| reserved.eq_ignore_ascii_case(name.as_str()))
+            })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
     );
@@ -343,18 +347,32 @@ impl<S: ApiCompatibleProviderSettings> ApiCompatibleProviderConfigurationView<S>
     fn remove_provider(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let id = self.state.read(cx).id.clone();
         let fs = <dyn fs::Fs>::global(cx);
-        settings::update_settings_file(fs, cx, move |settings, _| {
-            let Some(language_models) = settings.language_models.as_mut() else {
-                return;
-            };
+        let state = self.state.clone();
+        let settings_update =
+            settings::update_settings_file_with_completion(fs, cx, move |settings, _| {
+                let Some(language_models) = settings.language_models.as_mut() else {
+                    return;
+                };
 
-            if let Some(providers) = language_models.openai_compatible.as_mut() {
-                providers.remove(id.as_ref());
-            }
-            if let Some(providers) = language_models.anthropic_compatible.as_mut() {
-                providers.remove(id.as_ref());
-            }
-        });
+                if let Some(providers) = language_models.openai_compatible.as_mut() {
+                    providers.remove(id.as_ref());
+                }
+                if let Some(providers) = language_models.anthropic_compatible.as_mut() {
+                    providers.remove(id.as_ref());
+                }
+            });
+        cx.spawn(async move |_this, cx| {
+            settings_update
+                .await
+                .map_err(|_| anyhow::anyhow!("Settings update was canceled"))??;
+            // Only discard the stored key after the provider is gone from
+            // settings, so a failed update cannot leave it unusable.
+            state
+                .update(cx, |state, cx| state.set_api_key(None, cx))
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn should_render_editor(&self, cx: &Context<Self>) -> bool {

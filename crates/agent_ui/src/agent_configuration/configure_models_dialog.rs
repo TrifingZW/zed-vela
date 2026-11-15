@@ -45,6 +45,16 @@ use ui::{
 use util::ResultExt as _;
 use workspace::{DismissDecision, ModalView, Workspace};
 
+/// Headers written by the request builders. Allowing them as custom headers
+/// would duplicate or override authentication and protocol headers.
+const RESERVED_CUSTOM_HEADERS: &[&str] = &[
+    "authorization",
+    "content-type",
+    "accept",
+    "x-api-key",
+    "anthropic-version",
+];
+
 enum Mode {
     /// The provider list, mirroring the LLM Providers settings page.
     List,
@@ -485,9 +495,8 @@ fn custom_headers_from_form(form: &LlmProviderForm, cx: &App) -> CustomHeaders {
             if name.is_empty() {
                 return None;
             }
-            // These are managed by the request builders and cannot be overridden,
-            // matching how custom headers are resolved when loading settings.
-            if ["Authorization", "Content-Type", "Accept"]
+            // These are managed by the request builders and cannot be overridden.
+            if RESERVED_CUSTOM_HEADERS
                 .iter()
                 .any(|reserved| reserved.eq_ignore_ascii_case(name))
             {
@@ -538,6 +547,37 @@ fn apply_fetched_models(
         form.models.push(model);
     }
     form.fetch_models_error = None;
+}
+
+fn set_fetch_models_result(
+    this: &gpui::WeakEntity<ConfigureModelsDialog>,
+    cx: &mut gpui::AsyncWindowContext,
+    result: anyhow::Result<Vec<FetchedModel>>,
+) {
+    let update_result = cx.update(|window, cx| {
+        this.update(cx, |this, cx| {
+            let Mode::Form(form) = &mut this.mode else {
+                return;
+            };
+            form.fetch_models_in_progress = false;
+            match result {
+                Ok(models) => apply_fetched_models(form, models, window, cx),
+                Err(error) => {
+                    form.fetch_models_error =
+                        Some(format!("Failed to fetch models: {error:#}").into());
+                }
+            }
+            cx.notify();
+        })
+    });
+    match update_result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) | Err(error) => {
+            log::debug!(
+                "configure models dialog closed before fetching models finished: {error}"
+            );
+        }
+    }
 }
 
 fn new_input(
@@ -1161,18 +1201,27 @@ impl ConfigureModelsDialog {
             return div().into_any_element();
         };
         let editing = form.editing.is_some();
-        // Compatible providers store their key in the system keychain, so query
-        // the provider directly to show the same configured state as single-key
-        // providers such as DeepSeek.
-        let configured_api_key = form.editing.as_ref().and_then(|provider_id| {
-            let provider = LanguageModelRegistry::read_global(cx).provider(provider_id)?;
-            if provider.is_authenticated(cx) {
-                let env_var_name = provider.api_key_env_var_name(cx);
-                Some((provider, env_var_name))
-            } else {
-                None
-            }
-        });
+        let current_api_url = form.api_url.read(cx).text(cx).trim().to_string();
+        let api_url_changed = form
+            .original_api_url
+            .as_deref()
+            .is_some_and(|original| original.trim() != current_api_url);
+        // Keys are scoped to the saved URL. Once the URL changes, the stored
+        // key cannot authenticate the new endpoint, so show the input instead of
+        // a misleading "Configured" card.
+        let configured_api_key = if api_url_changed {
+            None
+        } else {
+            form.editing.as_ref().and_then(|provider_id| {
+                let provider = LanguageModelRegistry::read_global(cx).provider(provider_id)?;
+                if provider.is_authenticated(cx) {
+                    let env_var_name = provider.api_key_env_var_name(cx);
+                    Some((provider, env_var_name))
+                } else {
+                    None
+                }
+            })
+        };
         let api_key_body = match configured_api_key {
             Some((provider, env_var_name)) => {
                 Self::render_configured_api_key(&provider, env_var_name)
@@ -1241,15 +1290,14 @@ impl ConfigureModelsDialog {
         }
 
         let typed_api_key = form.api_key.read(cx).text(cx).trim().to_string();
-        let api_key = if !typed_api_key.is_empty() {
-            Some(typed_api_key)
-        } else if form.original_api_url.as_deref() == Some(api_url.as_str()) {
-            // Stored keys are scoped to the saved API URL. Once the URL changes,
-            // the form has no key for the new endpoint until the user enters one.
+        let typed_api_key = (!typed_api_key.is_empty()).then_some(typed_api_key);
+        // Stored keys are scoped to the saved API URL. Once the URL changes,
+        // the form has no key for the new endpoint until the user enters one.
+        let stored_key_provider = if typed_api_key.is_none()
+            && form.original_api_url.as_deref() == Some(api_url.as_str())
+        {
             form.editing.as_ref().and_then(|provider_id| {
-                LanguageModelRegistry::read_global(cx)
-                    .provider(provider_id)
-                    .and_then(|provider| provider.api_key_for_request(cx))
+                LanguageModelRegistry::read_global(cx).provider(provider_id)
             })
         } else {
             None
@@ -1264,6 +1312,41 @@ impl ConfigureModelsDialog {
         form.fetch_models_in_progress = true;
         form.fetch_models_error = None;
         let task = cx.spawn_in(window, async move |this, cx| {
+            let api_key = if let Some(provider) = stored_key_provider {
+                let authenticate_provider = provider.clone();
+                let authenticate_task = match cx
+                    .update(move |_window, cx| authenticate_provider.authenticate(cx))
+                {
+                    Ok(task) => task,
+                    Err(error) => {
+                        set_fetch_models_result(
+                            &this,
+                            cx,
+                            Err(anyhow::anyhow!(
+                                "Failed to access the API key provider: {error}"
+                            )),
+                        );
+                        return;
+                    }
+                };
+                match authenticate_task.await {
+                    Ok(()) | Err(AuthenticateError::CredentialsNotFound) => {}
+                    Err(error) => {
+                        let result = Err(anyhow::anyhow!(
+                            "Failed to load the API key: {error}"
+                        ));
+                        set_fetch_models_result(&this, cx, result);
+                        return;
+                    }
+                }
+                let key_provider = provider.clone();
+                cx.update(move |_window, cx| key_provider.api_key_for_request(cx))
+                    .ok()
+                    .flatten()
+            } else {
+                typed_api_key
+            };
+
             let result = cx
                 .background_spawn(async move {
                     fetch_compatible_models(
@@ -1277,30 +1360,7 @@ impl ConfigureModelsDialog {
                 })
                 .await;
 
-            let update_result = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    let Mode::Form(form) = &mut this.mode else {
-                        return;
-                    };
-                    form.fetch_models_in_progress = false;
-                    match result {
-                        Ok(models) => apply_fetched_models(form, models, window, cx),
-                        Err(error) => {
-                            form.fetch_models_error =
-                                Some(format!("Failed to fetch models: {error:#}").into());
-                        }
-                    }
-                    cx.notify();
-                })
-            });
-            match update_result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) | Err(error) => {
-                    log::debug!(
-                        "configure models dialog closed before fetching models finished: {error}"
-                    );
-                }
-            }
+            set_fetch_models_result(&this, cx, result);
         });
         form.fetch_models_task = Some(task);
         cx.notify();
@@ -2353,21 +2413,21 @@ fn validate_llm_provider_form(
     }
 
     let api_key = values.api_key.trim().to_string();
-    if values.editing.is_none() && api_key.is_empty() {
+    let env_var_name = format!("{}_API_KEY", provider_name).to_case(Case::UpperSnake);
+    let env_var_is_set =
+        std::env::var(&env_var_name).is_ok_and(|value| !value.trim().is_empty());
+    if values.editing.is_none() && api_key.is_empty() && !env_var_is_set {
         // A provider can be created without typing its key when the
         // environment variable that provides it is already set.
-        let env_var_name = format!("{}_API_KEY", provider_name).to_case(Case::UpperSnake);
-        let env_var_is_set =
-            std::env::var(&env_var_name).is_ok_and(|value| !value.trim().is_empty());
-        if !env_var_is_set {
-            return Err("API Key cannot be empty".into());
-        }
+        return Err("API Key cannot be empty".into());
     }
     // API keys are stored in the keychain per API URL, so a changed URL cannot
-    // reuse the existing key and the user has to provide it again.
+    // reuse the existing key. An environment variable is URL-independent and
+    // remains usable for the new endpoint.
     if let Some(original_api_url) = &values.original_api_url
         && api_key.is_empty()
         && &api_url != original_api_url
+        && !env_var_is_set
     {
         return Err("API Key is required when changing the API URL".into());
     }
@@ -2380,7 +2440,7 @@ fn validate_llm_provider_form(
             continue;
         }
         // Managed by the request builders, so they cannot be overridden.
-        if ["Authorization", "Content-Type", "Accept"]
+        if RESERVED_CUSTOM_HEADERS
             .iter()
             .any(|reserved| reserved.eq_ignore_ascii_case(name))
         {

@@ -963,7 +963,11 @@ impl NativeAgent {
                                 // now would pair the new tree with the previous
                                 // branch's messages, so wait for the switch to
                                 // publish this event again once both agree.
-                                if thread.is_switching_conversation_branch() {
+                                // Restoring a saved tree has the same problem while
+                                // its segments are still being replayed.
+                                if thread.is_switching_conversation_branch()
+                                    || thread.is_restoring_conversation_tree()
+                                {
                                     return;
                                 }
                                 (

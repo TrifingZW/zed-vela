@@ -4613,6 +4613,14 @@ impl AcpThread {
         self.conversation_tree_switching
     }
 
+    /// Whether branch segments are still being replayed after loading a saved
+    /// tree. The tree structure is installed up front, but the entry counts and
+    /// live segment boundaries only become accurate as each segment is
+    /// replayed, so persistence must wait for the restore to finish.
+    pub fn is_restoring_conversation_tree(&self) -> bool {
+        self.restoring_conversation_segment
+    }
+
     /// Whether the conversation tree can be edited right now: only idle root
     /// threads of agents that archive branches expose tree mutations.
     pub fn can_edit_conversation_tree(&self) -> bool {
@@ -21337,6 +21345,33 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[gpui::test]
+    async fn restoring_flag_tracks_segment_replay(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+
+        thread.update(cx, |thread, cx| {
+            assert!(!thread.is_restoring_conversation_tree());
+            thread.restore_conversation_tree(SerializedConversationTree {
+                active: 0,
+                nodes: vec![SerializedConversationNode {
+                    id: 0,
+                    parent: None,
+                    label: "Main".into(),
+                    awaiting_user_message: false,
+                    start_client_id: None,
+                }],
+            });
+            assert!(thread.begin_conversation_node_replay(ConversationNodeId::from_u64(0)));
+            assert!(
+                thread.is_restoring_conversation_tree(),
+                "persistence must wait while segments are replayed"
+            );
+            thread.finish_conversation_tree_restore(cx);
+            assert!(!thread.is_restoring_conversation_tree());
+        });
     }
 
     #[gpui::test]

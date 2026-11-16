@@ -18,6 +18,11 @@ rustflags = ["-C", "target-feature=+crt-static"]
 # so the base Windows flags from `.cargo/config.toml` are repeated here. Omitting
 # them silently drops `crt-static` (livekit fails to link) and `target-cpu=native`.
 # `target-cpu=native` assumes the build host is the machine that runs the binary.
+#
+# Do not add `-Z fmt-debug=none`: it makes every `{:?}` in the bundled build
+# print nothing, including derived `Debug` impls. Runtime code relies on it (for
+# example the remote server detects image formats with `format!("{:?}")`), so
+# the release binary would silently lose behavior, not just metadata.
 [target.'cfg(target_os = "windows")']
 rustflags = [
     "--cfg",
@@ -28,8 +33,6 @@ rustflags = [
     "target-cpu=native",
     "-Z",
     "location-detail=none",
-    "-Z",
-    "fmt-debug=none",
 ]
 
 [target.aarch64-unknown-linux-musl]

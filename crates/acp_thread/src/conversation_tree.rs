@@ -442,10 +442,32 @@ impl ConversationTree {
             // The boundary falls exactly on a turn boundary: the node keeps its
             // entries (as a sibling branch) or is removed, and its parent
             // becomes the active node.
-            let parent = self.nodes.get(&node_id).and_then(|node| node.parent);
-            self.active = parent.unwrap_or(self.root);
-            if mode == ConversationTruncation::Discard {
-                self.remove_subtree(node_id);
+            if node_id == self.root {
+                // The root cannot become an inactive sibling, and removing it
+                // would delete the whole tree. A boundary at the root's start
+                // therefore truncates the root's own entries instead; discarding
+                // also drops the branches that followed it.
+                if mode == ConversationTruncation::Discard {
+                    let children = self
+                        .nodes
+                        .get(&self.root)
+                        .map(|root| root.children.clone())
+                        .unwrap_or_default();
+                    for child in children {
+                        self.remove_subtree(child);
+                    }
+                }
+                if let Some(root) = self.nodes.get_mut(&self.root) {
+                    root.entry_count = 0;
+                    root.stored_entries.clear();
+                }
+                self.active = self.root;
+            } else {
+                let parent = self.nodes.get(&node_id).and_then(|node| node.parent);
+                self.active = parent.unwrap_or(self.root);
+                if mode == ConversationTruncation::Discard {
+                    self.remove_subtree(node_id);
+                }
             }
         } else {
             // The boundary falls inside a node's own entries. Only that node's
@@ -467,7 +489,9 @@ impl ConversationTree {
                 // Keep the prefix in the node and, when preserving, move the
                 // suffix into a child branch. The child's path starts at this
                 // node, so switching to it restores the full turn up to the old
-                // boundary instead of losing the truncated part.
+                // boundary instead of losing the truncated part. Existing
+                // children continue from the node's old end, so they move under
+                // the suffix branch as well.
                 let suffix = if keep < node.stored_entries.len() {
                     node.stored_entries.split_off(keep)
                 } else {
@@ -483,11 +507,29 @@ impl ConversationTree {
 
                 if mode == ConversationTruncation::Preserve && !suffix.is_empty() {
                     let suffix_len = suffix.len();
+                    // Children that already diverged from this node continue from
+                    // the end of its full segment, which now lives in the suffix
+                    // branch. Without re-parenting them their path would skip the
+                    // suffix and silently lose that context.
+                    let existing_children = self
+                        .nodes
+                        .get(&id)
+                        .map(|node| node.children.clone())
+                        .unwrap_or_default();
                     match self.create_branch(id, suffix_label) {
                         Ok(branch) => {
+                            if let Some(id_node) = self.nodes.get_mut(&id) {
+                                id_node.children = vec![branch];
+                            }
+                            for child in &existing_children {
+                                if let Some(child_node) = self.nodes.get_mut(child) {
+                                    child_node.parent = Some(branch);
+                                }
+                            }
                             if let Some(branch_node) = self.nodes.get_mut(&branch) {
                                 branch_node.entry_count = suffix_len;
                                 branch_node.stored_entries = suffix;
+                                branch_node.children = existing_children;
                                 branch_node.awaiting_user_message = false;
                             }
                         }
@@ -891,6 +933,56 @@ mod tests {
     }
 
     #[test]
+    fn truncating_inside_a_node_reparents_its_existing_children() {
+        let mut tree = ConversationTree::new();
+        let mut entries = Vec::new();
+
+        tree.begin_user_turn("First".into());
+        for id in ["a1", "a2", "a3", "a4"] {
+            entries.push(entry(id));
+            tree.record_entry_push();
+        }
+        let first = tree.active_node();
+
+        let old_child = tree
+            .create_branch(first, "Old child".into())
+            .expect("old child created");
+        tree.materialize(old_child, &mut entries)
+            .expect("materialized old child");
+        entries.push(entry("c1"));
+        tree.record_entry_push();
+        tree.materialize(first, &mut entries)
+            .expect("back to first");
+
+        assert!(tree.truncate_active_path(2, &mut entries, ConversationTruncation::Preserve));
+        assert_eq!(tree.active_node(), first);
+        let suffix = tree
+            .node(first)
+            .and_then(|node| node.children.first().copied())
+            .expect("suffix branch");
+        assert_eq!(tree.entry_count(suffix), 2);
+        assert_eq!(
+            tree.node(first).expect("first").children,
+            vec![suffix],
+            "the suffix branch replaces the old children under the truncated node"
+        );
+        assert_eq!(
+            tree.node(suffix).expect("suffix").children,
+            vec![old_child],
+            "children that continued after the suffix move under it"
+        );
+        assert_eq!(
+            tree.node(old_child).and_then(|node| node.parent()),
+            Some(suffix)
+        );
+
+        // Switching to the old child must keep the whole original turn.
+        tree.materialize(old_child, &mut entries)
+            .expect("materialized old child");
+        assert_eq!(entry_ids(&entries), vec!["a1", "a2", "a3", "a4", "c1"]);
+    }
+
+    #[test]
     fn truncating_with_discard_removes_the_abandoned_branch() {
         let mut tree = ConversationTree::new();
         let mut entries = Vec::new();
@@ -1170,6 +1262,38 @@ mod tests {
             .materialize(nephew, &mut entries)
             .expect("materialized nephew");
         assert_eq!(entry_ids(&entries), vec!["a1", "c1", "d1", "d2"]);
+    }
+
+    #[test]
+    fn truncating_at_the_root_boundary_keeps_the_tree() {
+        for mode in [
+            ConversationTruncation::Preserve,
+            ConversationTruncation::Discard,
+        ] {
+            let mut tree = ConversationTree::new();
+            let mut entries = Vec::new();
+
+            // The root collects entries that precede the first user turn, such as
+            // a compaction marker, before the first branch starts.
+            entries.push(entry("marker"));
+            tree.record_entry_push();
+            tree.begin_user_turn("First".into());
+            entries.push(entry("a1"));
+            tree.record_entry_push();
+
+            assert!(tree.truncate_active_path(0, &mut entries, mode));
+            assert_eq!(tree.active_node(), tree.root);
+            assert_eq!(
+                tree.node_count(),
+                if mode == ConversationTruncation::Discard {
+                    1
+                } else {
+                    2
+                },
+                "the root must always survive"
+            );
+            assert!(entries.is_empty(), "the root's entries are truncated too");
+        }
     }
 
     #[test]

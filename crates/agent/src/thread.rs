@@ -2186,23 +2186,40 @@ impl Thread {
             .filter(|(id, _, _)| !self.archived_branch_messages.contains_key(id))
             .collect();
 
-        for (id, parent, start) in specs {
-            let Some(parent_messages) = self.archived_branch_messages.get_mut(&parent) else {
-                continue;
-            };
-            let Some(position) = parent_messages.iter().position(|message| {
-                matches!(
-                    &**message,
-                    Message::User(message) if message.id == start
-                )
-            }) else {
-                log::warn!(
-                    "could not split the archived parent segment for conversation branch {id:?}"
-                );
-                continue;
-            };
-            let suffix = parent_messages.split_off(position);
-            self.archived_branch_messages.insert(id, suffix);
+        let mut pending = specs;
+        // A truncation can move an older child under a suffix branch that was
+        // created later, so a node's parent may only become splittable in a
+        // later pass.
+        while !pending.is_empty() {
+            let mut made_progress = false;
+            let mut deferred = Vec::new();
+            for (id, parent, start) in pending.drain(..) {
+                if self.archived_branch_messages.contains_key(&id) {
+                    continue;
+                }
+                let Some(parent_messages) = self.archived_branch_messages.get_mut(&parent) else {
+                    deferred.push((id, parent, start));
+                    continue;
+                };
+                let Some(position) = parent_messages.iter().position(|message| {
+                    matches!(
+                        &**message,
+                        Message::User(message) if message.id == start
+                    )
+                }) else {
+                    log::warn!(
+                        "could not split the archived parent segment for conversation branch {id:?}"
+                    );
+                    continue;
+                };
+                let suffix = parent_messages.split_off(position);
+                self.archived_branch_messages.insert(id, suffix);
+                made_progress = true;
+            }
+            if !made_progress {
+                break;
+            }
+            pending = deferred;
         }
     }
 
@@ -8281,6 +8298,61 @@ mod tests {
         thread.request_token_usage.insert(user_message_id, usage);
         thread.context_usage =
             context_usage_from_history(&thread.messages, &thread.request_token_usage);
+    }
+
+    fn user_message(id: ClientUserMessageId, text: &str) -> Arc<Message> {
+        Arc::new(Message::User(UserMessage {
+            id,
+            content: Arc::from([UserMessageContent::Text(text.to_string())]),
+        }))
+    }
+
+    #[gpui::test]
+    async fn live_segment_ranges_follow_branch_boundaries(cx: &mut TestAppContext) {
+        let (thread, _event_stream, _fake) = setup_thread_for_test(cx).await;
+        let first = ClientUserMessageId::new();
+        let second = ClientUserMessageId::new();
+        let root = ConversationNodeId::from_u64(0);
+        let first_node = ConversationNodeId::from_u64(1);
+        let second_node = ConversationNodeId::from_u64(2);
+
+        thread.update(cx, |thread, _cx| {
+            thread.messages = vec![
+                user_message(first.clone(), "first"),
+                user_message(second.clone(), "second"),
+            ];
+            let segments = vec![
+                (root, None),
+                (first_node, Some(first.clone())),
+                (second_node, Some(second.clone())),
+            ];
+            assert_eq!(
+                thread.live_segment_ranges(&segments),
+                Some(vec![(root, 0, 0), (first_node, 0, 1), (second_node, 1, 2)]),
+                "each node owns the messages starting at its own user message"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn live_segment_ranges_report_a_missing_boundary(cx: &mut TestAppContext) {
+        let (thread, _event_stream, _fake) = setup_thread_for_test(cx).await;
+        let present = ClientUserMessageId::new();
+        let missing = ClientUserMessageId::new();
+
+        thread.update(cx, |thread, _cx| {
+            thread.messages = vec![user_message(present.clone(), "present")];
+            let segments = vec![
+                (ConversationNodeId::from_u64(0), None),
+                (ConversationNodeId::from_u64(1), Some(present)),
+                (ConversationNodeId::from_u64(2), Some(missing)),
+            ];
+            assert_eq!(
+                thread.live_segment_ranges(&segments),
+                None,
+                "merging an unknown branch into its parent would drop its context"
+            );
+        });
     }
 
     fn enable_echo_tool(thread: &Entity<Thread>, cx: &mut TestAppContext) {

@@ -20,6 +20,10 @@ pub struct ApiKeyState {
     pub url: SharedString,
     /// An additional identifier (typically the provider name) included in the keychain key.
     credentials_scope: Option<SharedString>,
+    /// The scoped keychain entry of a URL this provider used before its settings changed.
+    /// It cannot be reused once the URL changes, but it is only deleted after the next
+    /// successful write so a failed write never loses the usable key.
+    stale_credentials_key: Option<SharedString>,
     env_var: EnvVar,
     load_status: LoadStatus,
     load_task: Option<ApiKeyLoad>,
@@ -86,9 +90,21 @@ impl ApiKeyState {
         Self {
             url,
             credentials_scope: scope,
+            stale_credentials_key: None,
             env_var,
             load_status: LoadStatus::NotLoaded,
             load_task: None,
+        }
+    }
+
+    /// Remembers the keychain entry of the previous URL before it is replaced.
+    ///
+    /// Scoped keys are addressed by both scope and URL, so changing the URL
+    /// leaves the old entry unreachable; unscoped keys are shared per URL and
+    /// must be left alone.
+    fn remember_previous_url(&mut self, url: &str) {
+        if self.credentials_scope.is_some() && self.url.as_str() != url {
+            self.stale_credentials_key = Some(self.credentials_key(self.url.as_str()));
         }
     }
 
@@ -188,6 +204,9 @@ impl ApiKeyState {
         };
 
         let credentials_key = self.credentials_key(&url);
+        // A URL change can also be observed by `load_if_needed` before the new key is
+        // written, so the orphaned entry of the old URL is tracked on the state.
+        let stale_credentials_key = self.stale_credentials_key.clone();
         // Legacy keys live under the bare URL. Remove that entry as well when a key is
         // deleted, or it would be migrated back in on the next load.
         let legacy_url = (self.credentials_scope.is_some() && key.is_none()).then(|| url.clone());
@@ -204,19 +223,26 @@ impl ApiKeyState {
             }
             // The new key is safely stored (or the requested key is gone), so
             // cleaning up the previous URL's scoped entry is best-effort.
-            if let Some(previous_credentials_key) = &previous_credentials_key
-                && previous_credentials_key.as_str() != credentials_key.as_str()
+            for previous_credentials_key in [
+                previous_credentials_key.as_ref(),
+                stale_credentials_key.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
             {
-                provider
-                    .delete_credentials(previous_credentials_key, cx)
-                    .await
-                    .log_err();
+                if previous_credentials_key.as_str() != credentials_key.as_str() {
+                    provider
+                        .delete_credentials(previous_credentials_key, cx)
+                        .await
+                        .log_err();
+                }
             }
             ent.update(cx, |ent, cx| {
                 let key_state = get_this(ent);
                 if key_state.url != url {
                     return;
                 }
+                key_state.stale_credentials_key = None;
                 key_state.load_task = None;
                 key_state.load_status = match &key {
                     Some(key) => LoadStatus::Loaded(ApiKey {
@@ -288,6 +314,7 @@ impl ApiKeyState {
             && !key.is_empty()
         {
             let api_key = ApiKey::from_env(self.env_var.name.clone(), key);
+            self.remember_previous_url(&url);
             self.url = url;
             self.load_status = LoadStatus::Loaded(api_key);
             self.load_task = None;
@@ -303,6 +330,7 @@ impl ApiKeyState {
             let credentials_key = self.credentials_key(&url);
             let load_task = Self::load(url.clone(), credentials_key, get_this, provider, cx);
             let completion = load_task.completion.clone();
+            self.remember_previous_url(&url);
             self.url = url;
             self.load_status = LoadStatus::NotLoaded;
             self.load_task = Some(load_task);
@@ -589,7 +617,7 @@ mod tests {
             Some(b"scoped-key".as_slice())
         );
         assert!(
-            provider.state.lock().keys.get(URL).is_none(),
+            !provider.state.lock().keys.contains_key(URL),
             "scoped keys must not be written under the bare URL"
         );
 
@@ -769,10 +797,71 @@ mod tests {
             .expect("delete");
 
         let credentials = provider.state.lock();
-        assert!(credentials.keys.get(&scoped_key).is_none());
+        assert!(!credentials.keys.contains_key(&scoped_key));
         assert!(
-            credentials.keys.get(URL).is_none(),
+            !credentials.keys.contains_key(URL),
             "the legacy entry would be migrated back on the next load"
+        );
+    }
+
+    #[gpui::test]
+    async fn changing_the_url_through_a_reload_still_removes_the_previous_scoped_entry(
+        cx: &mut TestAppContext,
+    ) {
+        let provider = Arc::new(FakeCredentialsProvider::default());
+        let state = new_state(Some(SCOPE), cx);
+        let url = SharedString::from(URL);
+        state
+            .update(cx, |state, cx| {
+                state.store(
+                    url,
+                    Some("first-key".into()),
+                    |state| state,
+                    provider.clone(),
+                    cx,
+                )
+            })
+            .await
+            .expect("store the first key");
+
+        // A provider observes the settings change and reloads the key for the new
+        // URL before the dialog saves the newly typed key.
+        let new_url = SharedString::from(OTHER_URL);
+        state
+            .update(cx, |state, cx| {
+                state.load_if_needed(new_url.clone(), |state| state, provider.clone(), cx)
+            })
+            .await
+            .expect("load the new url");
+        assert_eq!(
+            state.read_with(cx, |state, _| state.url.clone()),
+            new_url,
+            "the reload must switch the state to the new url"
+        );
+
+        state
+            .update(cx, |state, cx| {
+                state.store(
+                    new_url,
+                    Some("second-key".into()),
+                    |state| state,
+                    provider.clone(),
+                    cx,
+                )
+            })
+            .await
+            .expect("store a key for the new url");
+
+        let first_key = format!("zed-llm-provider:{}:{SCOPE}:{URL}", SCOPE.len());
+        let second_key = format!("zed-llm-provider:{}:{SCOPE}:{OTHER_URL}", SCOPE.len());
+        let credentials = provider.state.lock();
+        assert!(
+            !credentials.keys.contains_key(&first_key),
+            "the key for the URL left through a reload can never be reused"
+        );
+        assert_eq!(
+            credentials.keys.get(&second_key).map(Vec::as_slice),
+            Some(b"second-key".as_slice())
         );
     }
 
@@ -810,7 +899,7 @@ mod tests {
         let second_key = format!("zed-llm-provider:{}:{SCOPE}:{OTHER_URL}", SCOPE.len());
         let credentials = provider.state.lock();
         assert!(
-            credentials.keys.get(&first_key).is_none(),
+            !credentials.keys.contains_key(&first_key),
             "the key for the previous URL can never be reused"
         );
         assert_eq!(

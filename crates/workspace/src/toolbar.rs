@@ -123,11 +123,14 @@ impl Render for Toolbar {
             .border_color(cx.theme().colors().border_variant)
             .bg(cx.theme().colors().toolbar_background)
             .when(has_left_items || has_right_items, |this| {
-                // Matches the agent panel toolbar: a fixed row height with the
-                // same 4px horizontal inset and no vertical padding.
+                // Matches the agent panel toolbar: a compact row height with
+                // the same 4px horizontal inset and no vertical padding.
                 this.child(
                     h_flex()
-                        .h(Tab::content_height(cx))
+                        // Keep the compact height for ordinary toolbar items, but
+                        // allow a multi-row item (such as a search/replace bar) to
+                        // grow the row instead of being clipped by it.
+                        .min_h(Tab::content_height(cx))
                         .flex_shrink_0()
                         .items_center()
                         .justify_between()

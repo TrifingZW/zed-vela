@@ -3448,7 +3448,10 @@ impl ToolbarItemView for ProjectSearchBar {
         if let Some(search) = active_pane_item.and_then(|i| i.downcast::<ProjectSearchView>()) {
             self.subscription = Some(cx.observe(&search, |_, _, cx| cx.notify()));
             self.active_project_search = Some(search);
-            ToolbarItemLocation::PrimaryLeft {}
+            // The project search bar is a multi-row panel. Keep it out of the
+            // compact primary toolbar row so it gets the toolbar's full-width
+            // secondary padding instead of being clipped to the row height.
+            ToolbarItemLocation::Secondary
         } else {
             ToolbarItemLocation::Hidden
         }

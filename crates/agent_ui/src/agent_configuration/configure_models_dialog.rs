@@ -573,9 +573,7 @@ fn set_fetch_models_result(
     match update_result {
         Ok(Ok(())) => {}
         Ok(Err(error)) | Err(error) => {
-            log::debug!(
-                "configure models dialog closed before fetching models finished: {error}"
-            );
+            log::debug!("configure models dialog closed before fetching models finished: {error}");
         }
     }
 }
@@ -1314,27 +1312,24 @@ impl ConfigureModelsDialog {
         let task = cx.spawn_in(window, async move |this, cx| {
             let api_key = if let Some(provider) = stored_key_provider {
                 let authenticate_provider = provider.clone();
-                let authenticate_task = match cx
-                    .update(move |_window, cx| authenticate_provider.authenticate(cx))
-                {
-                    Ok(task) => task,
-                    Err(error) => {
-                        set_fetch_models_result(
-                            &this,
-                            cx,
-                            Err(anyhow::anyhow!(
-                                "Failed to access the API key provider: {error}"
-                            )),
-                        );
-                        return;
-                    }
-                };
+                let authenticate_task =
+                    match cx.update(move |_window, cx| authenticate_provider.authenticate(cx)) {
+                        Ok(task) => task,
+                        Err(error) => {
+                            set_fetch_models_result(
+                                &this,
+                                cx,
+                                Err(anyhow::anyhow!(
+                                    "Failed to access the API key provider: {error}"
+                                )),
+                            );
+                            return;
+                        }
+                    };
                 match authenticate_task.await {
                     Ok(()) | Err(AuthenticateError::CredentialsNotFound) => {}
                     Err(error) => {
-                        let result = Err(anyhow::anyhow!(
-                            "Failed to load the API key: {error}"
-                        ));
+                        let result = Err(anyhow::anyhow!("Failed to load the API key: {error}"));
                         set_fetch_models_result(&this, cx, result);
                         return;
                     }
@@ -2414,8 +2409,7 @@ fn validate_llm_provider_form(
 
     let api_key = values.api_key.trim().to_string();
     let env_var_name = format!("{}_API_KEY", provider_name).to_case(Case::UpperSnake);
-    let env_var_is_set =
-        std::env::var(&env_var_name).is_ok_and(|value| !value.trim().is_empty());
+    let env_var_is_set = std::env::var(&env_var_name).is_ok_and(|value| !value.trim().is_empty());
     if values.editing.is_none() && api_key.is_empty() && !env_var_is_set {
         // A provider can be created without typing its key when the
         // environment variable that provides it is already set.

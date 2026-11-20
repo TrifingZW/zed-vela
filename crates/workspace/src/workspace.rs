@@ -48,7 +48,7 @@ use client::{
     proto::{self, ErrorCode, PanelId, PeerId},
 };
 use collections::{HashMap, HashSet, TypeIdHashMap, hash_map};
-use dock::{Dock, DockPosition, PanelButtons, PanelHandle, RESIZE_HANDLE_SIZE};
+use dock::{Dock, DockPosition, PanelButtons, PanelHandle, PanelZoomStyle, RESIZE_HANDLE_SIZE};
 use fs::Fs;
 use futures::{
     Future, FutureExt, StreamExt,
@@ -9375,6 +9375,25 @@ impl Workspace {
         self.zoomed.as_ref()
     }
 
+    /// The [`PanelZoomStyle`] of the currently zoomed panel. When nothing is
+    /// zoomed, or the zoomed item is an editor pane, this falls back to the
+    /// default style, which keeps the pre-existing padding for the zoom
+    /// position.
+    fn zoomed_panel_style(&self, window: &Window, cx: &App) -> PanelZoomStyle {
+        let Some(zoomed) = self.zoomed_item() else {
+            return PanelZoomStyle::DockAdjacent;
+        };
+        let zoomed_id = zoomed.entity_id();
+        self.all_docks()
+            .iter()
+            .find_map(|dock| {
+                dock.read(cx)
+                    .panel_with_id(zoomed_id)
+                    .map(|panel| panel.zoom_style(window, cx))
+            })
+            .unwrap_or(PanelZoomStyle::DockAdjacent)
+    }
+
     pub fn activate_next_window(&mut self, cx: &mut Context<Self>) {
         let Some(current_window_id) = cx.active_window().map(|a| a.window_id()) else {
             return;
@@ -10285,6 +10304,7 @@ impl Render for Workspace {
         };
         let centered_paddings = render_centered_paddings(pad_center_pane);
         let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
+        let zoomed_panel_style = self.zoomed_panel_style(window, cx);
         let ui_font = theme_settings::setup_ui_font(window, cx);
 
         let theme = cx.theme().clone();
@@ -10732,6 +10752,7 @@ impl Render for Workspace {
                                     .overflow_hidden()
                                     .border_color(colors.border)
                                     .bg(colors.background)
+                                    .debug_selector(|| "zoomed_panel_overlay".into())
                                     .child(zoomed_element)
                                     .inset_0()
                                     .shadow_lg();
@@ -10740,13 +10761,52 @@ impl Render for Workspace {
                                     return Some(overlay);
                                 }
 
-                                Some(match self.zoomed_position {
-                                    Some(DockPosition::Left) => overlay.right_2().border_r_2(),
-                                    Some(DockPosition::Right) => overlay.left_2().border_l_2(),
-                                    Some(DockPosition::Bottom) => overlay.top_2().border_t_2(),
-                                    None => {
-                                        overlay.top_2().bottom_2().left_2().right_2().border_2()
+                                Some(match zoomed_panel_style {
+                                    PanelZoomStyle::Framed => {
+                                        // A Swiss-style frame: square corners around a
+                                        // 16px inset, with a solid dark plane offset
+                                        // by 8px underneath. The plane is a real shape
+                                        // rather than a translucent shadow, so it reads
+                                        // as a second physical layer, and the 8px
+                                        // offset leaves an equal 8px gutter before the
+                                        // workspace edge.
+                                        let opaque_window = theme.window_background_appearance()
+                                            == gpui::WindowBackgroundAppearance::Opaque;
+                                        let plane = div()
+                                            .absolute()
+                                            .debug_selector(|| "zoomed_panel_frame_plane".into())
+                                            .top_6()
+                                            .left_6()
+                                            .right_2()
+                                            .bottom_2()
+                                            .when(opaque_window, |this| {
+                                                // A darkened copy of the workspace
+                                                // background stays visible on dark
+                                                // themes, where a black shadow would
+                                                // disappear.
+                                                this.bg(colors
+                                                    .background
+                                                    .blend(gpui::black().opacity(0.45)))
+                                            });
+
+                                        div().absolute().inset_0().child(plane).child(
+                                            overlay
+                                                .top_4()
+                                                .bottom_4()
+                                                .left_4()
+                                                .right_4()
+                                                .border_2()
+                                                .shadow(Vec::new()),
+                                        )
                                     }
+                                    PanelZoomStyle::DockAdjacent => match self.zoomed_position {
+                                        Some(DockPosition::Left) => overlay.right_2().border_r_2(),
+                                        Some(DockPosition::Right) => overlay.left_2().border_l_2(),
+                                        Some(DockPosition::Bottom) => overlay.top_2().border_t_2(),
+                                        None => {
+                                            overlay.top_2().bottom_2().left_2().right_2().border_2()
+                                        }
+                                    },
                                 })
                             }))
                             .children(self.render_notifications(window, cx)),
@@ -17235,6 +17295,137 @@ mod tests {
             left.right() <= content.left() && content.right() <= right.left(),
             "the zoomed pane should sit between the paddings: left {left:?}, content {content:?}, right {right:?}"
         );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ZoomOverlayPadding {
+        /// Offsets from all four workspace edges are positive and equal.
+        Framed,
+        /// Only the edge opposite the right dock is offset.
+        DockAdjacentRight,
+    }
+
+    fn zoom_overlay_insets(cx: &mut VisualTestContext, workspace: &Entity<Workspace>) -> [f32; 4] {
+        let overlay = cx
+            .debug_bounds("zoomed_panel_overlay")
+            .expect("a zoomed panel should render an overlay");
+        let bounds = workspace.read_with(cx, |workspace, _| workspace.bounds);
+        [
+            f32::from(overlay.left() - bounds.left()),
+            f32::from(overlay.top() - bounds.top()),
+            f32::from(bounds.right() - overlay.right()),
+            f32::from(bounds.bottom() - overlay.bottom()),
+        ]
+    }
+
+    fn assert_zoom_overlay_padding(
+        cx: &mut VisualTestContext,
+        workspace: &Entity<Workspace>,
+        expected: ZoomOverlayPadding,
+    ) {
+        let insets = zoom_overlay_insets(cx, workspace);
+        match expected {
+            ZoomOverlayPadding::Framed => {
+                assert!(
+                    insets[0] > 0.5,
+                    "a framed zoom should offset the left edge: {insets:?}"
+                );
+                for inset in &insets[1..] {
+                    assert!(
+                        (inset - insets[0]).abs() < 0.5,
+                        "a framed zoom should offset all four edges equally: {insets:?}"
+                    );
+                }
+                // The frame's solid second plane is offset by 8px; the inset
+                // must leave at least that much gutter so the plane never
+                // reaches the workspace edge.
+                assert!(
+                    insets[0] + 0.5 >= 8.0,
+                    "a framed zoom should leave at least the plane offset as gutter: {insets:?}"
+                );
+
+                let overlay = cx
+                    .debug_bounds("zoomed_panel_overlay")
+                    .expect("a zoomed panel should render an overlay");
+                let plane = cx
+                    .debug_bounds("zoomed_panel_frame_plane")
+                    .expect("a framed zoom should render the second plane");
+                let offset = f32::from(plane.left() - overlay.left());
+                assert!(
+                    offset > 0.5,
+                    "the second plane should be offset from the frame: plane {plane:?}, overlay {overlay:?}"
+                );
+                for (edge, delta) in [
+                    ("top", f32::from(plane.top() - overlay.top())),
+                    ("right", f32::from(plane.right() - overlay.right())),
+                    ("bottom", f32::from(plane.bottom() - overlay.bottom())),
+                ] {
+                    assert!(
+                        (delta - offset).abs() < 0.5,
+                        "the second plane should be offset equally on all sides ({edge}): plane {plane:?}, overlay {overlay:?}"
+                    );
+                }
+            }
+            ZoomOverlayPadding::DockAdjacentRight => {
+                assert!(
+                    insets[0] > 0.5,
+                    "a zoomed right-docked panel should offset its left edge: {insets:?}"
+                );
+                for (edge, inset) in [
+                    ("top", insets[1]),
+                    ("right", insets[2]),
+                    ("bottom", insets[3]),
+                ] {
+                    assert!(
+                        inset.abs() < 0.5,
+                        "an assistant-mode zoom should not offset the {edge} edge: {insets:?}"
+                    );
+                }
+                assert!(
+                    cx.debug_bounds("zoomed_panel_frame_plane").is_none(),
+                    "a dock-adjacent zoom should not render the second plane"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_panel_zoom_style_controls_overlay_padding(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        add_an_item_to_active_pane(cx, &workspace, 1);
+
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            panel
+        });
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            panel.zoom_style = PanelZoomStyle::Framed;
+            cx.emit(PanelEvent::ZoomIn);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Right));
+        });
+        assert_zoom_overlay_padding(cx, &workspace, ZoomOverlayPadding::Framed);
+
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomOut));
+        cx.run_until_parked();
+
+        panel.update(cx, |panel, cx| {
+            panel.zoom_style = PanelZoomStyle::DockAdjacent;
+            cx.emit(PanelEvent::ZoomIn);
+        });
+        cx.run_until_parked();
+        assert_zoom_overlay_padding(cx, &workspace, ZoomOverlayPadding::DockAdjacentRight);
     }
 
     #[gpui::test]

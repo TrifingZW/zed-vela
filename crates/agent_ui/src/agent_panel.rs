@@ -55,9 +55,10 @@ use crate::{
 };
 use crate::{
     AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, Presentation,
+    RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell,
+    ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleAgentPresentation, ToggleNewThreadMenu,
+    ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -79,10 +80,10 @@ use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
-    Action, Anchor, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, Bounds,
-    ClipboardItem, DismissEvent, DispatchPhase, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point as GpuiPoint, PromptLevel, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt,
+    Action, Anchor, Animation, AnimationExt, AnyElement, AnyWeakView, App, AsyncWindowContext,
+    Bounds, ClipboardItem, DismissEvent, DispatchPhase, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point as GpuiPoint, PromptLevel, ScrollDelta, ScrollEvent, Subscription, Task, TaskExt,
     WeakEntity, anchored, canvas, deferred, point, prelude::*, pulsating_between, rems,
 };
 use language::LanguageRegistry;
@@ -107,7 +108,7 @@ use util::ResultExt as _;
 use workspace::{
     CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
     ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
-    dock::{DockPosition, Panel, PanelEvent},
+    dock::{DockPosition, Panel, PanelEvent, PanelZoomStyle},
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
 };
@@ -461,6 +462,8 @@ struct SerializedAgentPanel {
     last_active_terminal_id: Option<String>,
     #[serde(default)]
     new_draft_thread_id: Option<ThreadId>,
+    #[serde(default)]
+    presentation: Presentation,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -581,6 +584,20 @@ pub fn init(cx: &mut App) {
                         workspace.focus_panel::<AgentPanel>(window, cx);
                         panel.update(cx, |panel, cx| {
                             panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+                        });
+                    }
+                })
+                .register_action(|workspace, _: &ToggleAgentPresentation, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        workspace.focus_panel::<AgentPanel>(window, cx);
+                        // Action handlers run inside the workspace update, and
+                        // toggling the presentation updates the workspace again
+                        // (zoom and threads sidebar), so defer until the update
+                        // finishes.
+                        window.defer(cx, move |window, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.toggle_presentation(window, cx);
+                            });
                         });
                     }
                 })
@@ -1280,6 +1297,18 @@ pub struct AgentPanel {
     _extension_subscription: Option<Subscription>,
     _project_subscription: Subscription,
     zoomed: bool,
+    presentation: Presentation,
+    /// The presentation restored from KVP, applied on the first activation once
+    /// the panel is registered with the workspace dock.
+    pending_presentation: Option<Presentation>,
+    /// Whether entering Agent mode zoomed the panel, so leaving Agent mode only
+    /// restores the zoom state that existed before.
+    agent_mode_owns_zoom: bool,
+    /// Whether entering Agent mode opened the threads sidebar, so leaving Agent
+    /// mode only closes a sidebar that Agent mode itself opened.
+    agent_mode_opened_sidebar: bool,
+    /// Keeps the panel's presentation in sync with the workspace zoom state.
+    _workspace_zoom_subscription: Option<Subscription>,
     pending_serialization: Option<Task<Result<()>>>,
     persist_selected_agent_task: Task<()>,
     new_user_onboarding: Entity<AgentPanelOnboarding>,
@@ -1380,6 +1409,11 @@ impl AgentPanel {
             .as_ref()
             .map(|draft| draft.read(cx).thread_id);
 
+        // A presentation restored from KVP is not applied until the panel is
+        // activated; until then the pending value is the source of truth, so
+        // serializing during `load` cannot clobber it.
+        let presentation = self.pending_presentation.unwrap_or(self.presentation);
+
         let kvp = KeyValueStore::global(cx);
         self.pending_serialization = Some(cx.background_spawn(async move {
             save_serialized_panel(
@@ -1390,6 +1424,7 @@ impl AgentPanel {
                     last_active_thread,
                     last_active_terminal_id,
                     new_draft_thread_id,
+                    presentation,
                 },
                 kvp,
             )
@@ -1547,6 +1582,12 @@ impl AgentPanel {
 
                     if let Some(serialized_panel) = &serialized_panel {
                         panel.last_created_entry_kind = serialized_panel.last_created_entry_kind;
+                        // The panel is not registered with a dock yet, so a zoom
+                        // emitted here would have no listener. Remember the
+                        // presentation and apply it on first activation.
+                        if serialized_panel.presentation == Presentation::Agent {
+                            panel.pending_presentation = Some(Presentation::Agent);
+                        }
                     } else if let Some(entry_kind) = global_last_created_entry_kind {
                         panel.last_created_entry_kind = entry_kind;
                     }
@@ -1617,13 +1658,30 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
         let language_registry = project.read(cx).languages().clone();
         let client = workspace.client().clone();
         let workspace_id = workspace.database_id();
+
+        // The workspace owns the zoom state: some paths clear a zoomed panel
+        // without calling `set_zoomed` on it, so the panel reconciles its
+        // presentation (and its `zoomed` flag) with the workspace on every
+        // zoom change.
+        let workspace_zoom_subscription = workspace.weak_handle().upgrade().map(|workspace| {
+            cx.subscribe_in(
+                &workspace,
+                window,
+                |this, _workspace, event: &workspace::Event, window, cx| {
+                    if matches!(event, workspace::Event::ZoomChanged) {
+                        this.reconcile_presentation_with_zoom(window, cx);
+                    }
+                },
+            )
+        });
+
         let workspace = workspace.weak_handle();
 
         let context_server_registry =
@@ -1718,6 +1776,11 @@ impl AgentPanel {
             _extension_subscription: extension_subscription,
             _project_subscription,
             zoomed: false,
+            presentation: Presentation::Assistant,
+            pending_presentation: None,
+            agent_mode_owns_zoom: false,
+            agent_mode_opened_sidebar: false,
+            _workspace_zoom_subscription: workspace_zoom_subscription,
             pending_serialization: None,
             new_user_onboarding: onboarding,
             thread_store,
@@ -3868,6 +3931,126 @@ impl AgentPanel {
         }
     }
 
+    pub(crate) fn presentation(&self) -> Presentation {
+        self.presentation
+    }
+
+    /// Switches between Assistant mode and Agent mode.
+    ///
+    /// Assistant mode is the docked, editor-first presentation. Agent mode
+    /// zooms the panel into a sharp, square-cornered frame over the workspace,
+    /// opens the threads sidebar, and switches the panel to its agent-first
+    /// chrome. The panel keeps all of its functionality in both modes.
+    ///
+    /// Callers must not hold an update on the workspace: entering or leaving
+    /// Agent mode zooms the panel and toggles the threads sidebar, both of
+    /// which update the workspace in turn. Action handlers run inside the
+    /// workspace update, so they defer this call with `Window::defer`.
+    pub(crate) fn toggle_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.presentation {
+            Presentation::Assistant => {
+                self.presentation = Presentation::Agent;
+                self.enter_agent_mode(window, cx);
+            }
+            Presentation::Agent => {
+                self.presentation = Presentation::Assistant;
+                self.exit_agent_mode(window, cx);
+            }
+        }
+        self.serialize(cx);
+        cx.notify();
+    }
+
+    fn enter_agent_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // `zoomed` is maintained by the dock. Paths that clear the workspace
+        // zoom without notifying the panel are reconciled through
+        // `reconcile_presentation_with_zoom` when the workspace emits
+        // `ZoomChanged`.
+        if !self.zoomed {
+            self.agent_mode_owns_zoom = true;
+            cx.emit(PanelEvent::ZoomIn);
+        }
+        // Entering Agent mode may run while the workspace is leased (the dock
+        // calls `set_active` from inside a workspace update), and opening the
+        // threads sidebar updates the workspace. Defer the sidebar so the
+        // update composes.
+        let sidebar_to_open = window
+            .root::<MultiWorkspace>()
+            .flatten()
+            .filter(|multi_workspace| !multi_workspace.read(cx).sidebar_open());
+        if let Some(multi_workspace) = sidebar_to_open {
+            self.agent_mode_opened_sidebar = true;
+            cx.defer_in(window, move |_this, _window, cx| {
+                multi_workspace.update(cx, |multi_workspace, cx| {
+                    multi_workspace.open_sidebar(cx);
+                });
+            });
+        }
+        self.notify_workspace_of_zoom_style(window, cx);
+    }
+
+    fn exit_agent_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.agent_mode_owns_zoom) {
+            cx.emit(PanelEvent::ZoomOut);
+        }
+        if std::mem::take(&mut self.agent_mode_opened_sidebar)
+            && let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten()
+            && multi_workspace.read(cx).sidebar_open()
+        {
+            // Closing the sidebar updates the workspace, so defer it like the
+            // open in `enter_agent_mode`.
+            cx.defer_in(window, move |_this, window, cx| {
+                multi_workspace.update(cx, |multi_workspace, cx| {
+                    multi_workspace.close_sidebar(window, cx);
+                });
+            });
+        }
+        self.notify_workspace_of_zoom_style(window, cx);
+    }
+
+    /// Re-renders the workspace so it re-evaluates the zoom overlay style after
+    /// the presentation changed while this panel is the zoomed one. Deferred,
+    /// since the caller may already be inside a workspace update.
+    fn notify_workspace_of_zoom_style(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let this: AnyWeakView = cx.entity().downgrade().into();
+        cx.defer_in(window, move |_this, _window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                if workspace.zoomed_item() == Some(&this) {
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// Keeps the presentation and the `zoomed` flag in step with the workspace
+    /// whenever the workspace reports a zoom change. Some paths (zooming a
+    /// pane, revealing another dock) clear the zoom without calling
+    /// `set_zoomed` on the panel; Agent mode must not outlive its zoom.
+    ///
+    /// `ZoomChanged` is emitted as an effect, so this runs after the workspace
+    /// update completes and may safely read the workspace.
+    fn reconcile_presentation_with_zoom(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.presentation != Presentation::Agent {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let this: AnyWeakView = cx.entity().downgrade().into();
+        if workspace.read(cx).zoomed_item() == Some(&this) {
+            return;
+        }
+        self.zoomed = false;
+        self.presentation = Presentation::Assistant;
+        self.agent_mode_owns_zoom = false;
+        self.agent_mode_opened_sidebar = false;
+        self.serialize(cx);
+        cx.notify();
+    }
+
     pub(crate) fn open_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.dispatch_action(
             Box::new(zed_actions::OpenSettingsPage {
@@ -5313,6 +5496,17 @@ impl Panel for AgentPanel {
         self.is_active = active;
         if active {
             self.ensure_thread_initialized(window, cx);
+            if let Some(presentation) = self.pending_presentation.take() {
+                self.presentation = presentation;
+                if presentation == Presentation::Agent {
+                    // This runs while the dock activates the panel inside a
+                    // workspace update. `enter_agent_mode` only reads entities
+                    // that are not being updated and defers its own workspace
+                    // writes, so it is safe here.
+                    self.enter_agent_mode(window, cx);
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -5352,7 +5546,24 @@ impl Panel for AgentPanel {
 
     fn set_zoomed(&mut self, zoomed: bool, _window: &mut Window, cx: &mut Context<Self>) {
         self.zoomed = zoomed;
+        // The zoomed state is the source of truth: when something else takes
+        // the zoom or unzooms the panel, the presentation follows so the mode
+        // button always reflects the real layout. The threads sidebar is left
+        // untouched, since closing it here would be destructive.
+        if !zoomed && self.presentation == Presentation::Agent {
+            self.presentation = Presentation::Assistant;
+            self.agent_mode_owns_zoom = false;
+            self.agent_mode_opened_sidebar = false;
+            self.serialize(cx);
+        }
         cx.notify();
+    }
+
+    fn zoom_style(&self, _window: &Window, _cx: &App) -> PanelZoomStyle {
+        match self.presentation {
+            Presentation::Assistant => PanelZoomStyle::DockAdjacent,
+            Presentation::Agent => PanelZoomStyle::Framed,
+        }
     }
 }
 
@@ -6357,6 +6568,7 @@ impl AgentPanel {
             ToolbarMode::EmptyThread
         };
 
+        let presentation = self.presentation;
         let is_full_screen = self.is_zoomed(window, cx);
         let (icon_name, tooltip_text) = if is_full_screen {
             (IconName::Minimize, "Disable Full Screen")
@@ -6371,7 +6583,22 @@ impl AgentPanel {
                 this.toggle_zoom(&ToggleZoom, window, cx);
             }));
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let presentation_button = IconButton::new("toggle-agent-presentation", IconName::ZedAgent)
+            .icon_size(IconSize::Small)
+            .toggle_state(presentation == Presentation::Agent)
+            .tooltip(move |_, cx| {
+                let text = if presentation == Presentation::Agent {
+                    "Switch to Assistant Mode"
+                } else {
+                    "Switch to Agent Mode"
+                };
+                Tooltip::for_action(text, &ToggleAgentPresentation, cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_presentation(window, cx);
+            }));
+
+        let max_content_width = presentation.toolbar_content_width(cx);
 
         let base_container = h_flex()
             .size_full()
@@ -6477,7 +6704,12 @@ impl AgentPanel {
                             },
                         )
                         .when(can_create_entries, |this| this.child(new_thread_menu))
-                        .child(full_screen_button)
+                        .when(presentation == Presentation::Assistant, |this| {
+                            // Agent mode owns the zoom, so the manual full-screen
+                            // toggle would fight with the mode button next to it.
+                            this.child(full_screen_button)
+                        })
+                        .child(presentation_button)
                         .child(self.render_panel_options_menu(window, cx)),
                 )
                 .into_any_element()
@@ -6566,7 +6798,9 @@ impl AgentPanel {
         let context_menu_thread = thread.clone();
         let is_dragging = self.branch_graph_pan_origin.is_some();
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        // The graph header stands in for the agent panel toolbar, so it follows
+        // the toolbar's width rules for the current presentation.
+        let max_content_width = self.presentation.toolbar_content_width(cx);
 
         // The graph header replaces the agent panel toolbar, so its title must
         // line up with the thread title there: the same row padding, plus the
@@ -8112,10 +8346,12 @@ impl AgentPanel {
 mod tests {
     use super::*;
     use crate::NewWorktreeBranchTarget;
+    use crate::conversation_view::USER_MESSAGE_HORIZONTAL_INSET;
     use crate::conversation_view::tests::{StubAgentServer, init_test};
     use crate::test_support::{
-        active_session_id, active_thread_id, open_thread_with_connection,
-        open_thread_with_custom_connection, register_test_sidebar, send_message,
+        active_session_id, active_thread_id, open_draft_with_connection,
+        open_thread_with_connection, open_thread_with_custom_connection, register_test_sidebar,
+        send_message,
     };
     use acp_thread::{AgentConnection, StubAgentConnection, ThreadStatus};
     use action_log::ActionLog;
@@ -8555,6 +8791,357 @@ mod tests {
                 "focus should stay within the agent panel after resubmitting"
             );
         });
+    }
+
+    async fn setup_agent_presentation_test(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<AgentPanel>,
+        Entity<MultiWorkspace>,
+        Entity<Workspace>,
+        VisualTestContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let multi_workspace_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace_window
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .expect("workspace should be readable");
+        let mut cx = VisualTestContext::from_window(multi_workspace_window.into(), cx);
+        let multi_workspace = cx
+            .update(|window, _cx| window.root::<MultiWorkspace>().flatten())
+            .expect("test window should have a MultiWorkspace root");
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        register_test_sidebar(true, &mut cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        cx.run_until_parked();
+
+        (panel, multi_workspace, workspace, cx)
+    }
+
+    fn assert_panel_zoomed(
+        panel: &Entity<AgentPanel>,
+        workspace: &Entity<Workspace>,
+        cx: &impl gpui::AppContext,
+    ) {
+        let expected: AnyWeakView = panel.downgrade().into();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.zoomed_item(),
+                Some(&expected),
+                "the agent panel should be the zoomed item"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_agent_presentation_zooms_and_opens_threads_sidebar(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, multi_workspace, workspace, mut cx) = setup_agent_presentation_test(cx).await;
+
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Assistant
+        );
+        workspace.read_with(&cx, |workspace, _| {
+            assert!(
+                workspace.zoomed_item().is_none(),
+                "Assistant mode is not zoomed"
+            );
+        });
+        assert!(
+            !multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.sidebar_open()),
+            "Assistant mode leaves the threads sidebar closed"
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_presentation(window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Agent
+        );
+        assert_panel_zoomed(&panel, &workspace, &cx);
+        assert!(
+            multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.sidebar_open()),
+            "Agent mode opens the threads sidebar"
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_presentation(window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Assistant
+        );
+        workspace.read_with(&cx, |workspace, _| {
+            assert!(
+                workspace.zoomed_item().is_none(),
+                "leaving Agent mode unzooms the panel"
+            );
+        });
+        assert!(
+            !multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.sidebar_open()),
+            "leaving Agent mode closes the sidebar Agent mode opened"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_agent_mode_keeps_manually_opened_threads_sidebar(cx: &mut TestAppContext) {
+        let (panel, multi_workspace, _workspace, mut cx) = setup_agent_presentation_test(cx).await;
+
+        multi_workspace.update(&mut cx, |multi_workspace, cx| {
+            multi_workspace.open_sidebar(cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_presentation(window, cx);
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_presentation(window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.sidebar_open()),
+            "leaving Agent mode leaves a sidebar the user opened untouched"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_external_zoom_out_returns_panel_to_assistant_presentation(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, multi_workspace, workspace, mut cx) = setup_agent_presentation_test(cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_presentation(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Agent
+        );
+
+        // The user presses shift-escape while the panel is zoomed.
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_zoom(&ToggleZoom, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Assistant,
+            "unzooming the panel externally returns it to Assistant mode"
+        );
+        workspace.read_with(&cx, |workspace, _| {
+            assert!(workspace.zoomed_item().is_none());
+        });
+        assert!(
+            multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.sidebar_open()),
+            "a manual unzoom leaves the threads sidebar alone"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_pending_agent_presentation_applies_on_activation(cx: &mut TestAppContext) {
+        let (panel, multi_workspace, workspace, mut cx) = setup_agent_presentation_test(cx).await;
+
+        // Simulate a panel restored from KVP with Agent mode persisted. The
+        // zoom cannot be emitted during `load`, so activation applies it.
+        panel.update(&mut cx, |panel, _| {
+            panel.pending_presentation = Some(Presentation::Agent);
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Agent
+        );
+        assert_panel_zoomed(&panel, &workspace, &cx);
+        assert!(
+            multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.sidebar_open()),
+            "restoring Agent mode opens the threads sidebar"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_agent_mode_renders_floating_composer_card(cx: &mut TestAppContext) {
+        let (panel, _multi_workspace, _workspace, mut cx) = setup_agent_presentation_test(cx).await;
+        open_draft_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-composer-card").is_none(),
+            "Assistant mode keeps the composer attached to the panel bottom"
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_presentation(window, cx);
+        });
+        cx.run_until_parked();
+
+        let card = cx
+            .debug_bounds("agent-composer-card")
+            .expect("Agent mode renders the composer as a floating card");
+        assert!(card.size.width > px(0.));
+        let rem_size = cx.update(|_window, cx| {
+            ThemeSettings::get_global(cx).agent_ui_font_size(cx)
+        });
+        let max_content_width = cx.update(|_window, cx| {
+            AgentSettings::get_global(cx)
+                .agent_mode
+                .max_content_width
+                .expect("Agent mode content width is configured")
+        });
+        let expected_width = f32::from(max_content_width)
+            - 2.0 * f32::from(USER_MESSAGE_HORIZONTAL_INSET.to_pixels(rem_size));
+        assert!(
+            (f32::from(card.size.width) - expected_width).abs() < 0.5,
+            "the card aligns with the user message bubbles: {card:?}"
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_presentation(window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("agent-composer-card").is_none(),
+            "leaving Agent mode restores the attached composer"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_workspace_zoom_change_reconciles_agent_presentation(cx: &mut TestAppContext) {
+        let (panel, _multi_workspace, workspace, mut cx) = setup_agent_presentation_test(cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_presentation(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Agent
+        );
+
+        // Maximizing the editor pane clears the workspace zoom through a path
+        // that never calls `set_zoomed` on the panel.
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.toggle_editor_zoom(&workspace::ToggleEditorZoom, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Assistant,
+            "Agent mode must not outlive the zoom that defines it"
+        );
+        assert!(
+            !panel.read_with(&cx, |panel, _| panel.zoomed),
+            "the stale zoom flag is reconciled with the workspace"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_pending_agent_presentation_applies_through_dock_activation(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, _multi_workspace, workspace, mut cx) = setup_agent_presentation_test(cx).await;
+
+        // Simulate a panel restored from KVP with Agent mode persisted. The
+        // restore is applied when the dock activates the panel, which happens
+        // from inside a workspace update.
+        panel.update(&mut cx, |panel, _| {
+            panel.pending_presentation = Some(Presentation::Agent);
+        });
+        let position = cx.update(|window, cx| panel.read(cx).position(window, cx));
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.toggle_dock(position, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.toggle_dock(position, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Agent
+        );
+        assert_panel_zoomed(&panel, &workspace, &cx);
+    }
+
+    #[gpui::test]
+    async fn test_toggle_agent_presentation_action_defers_workspace_updates(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, multi_workspace, workspace, mut cx) = setup_agent_presentation_test(cx).await;
+
+        // The action is registered on the workspace, so its handler runs inside
+        // a workspace update.
+        workspace.update_in(&mut cx, |_workspace, window, cx| {
+            window.dispatch_action(Box::new(ToggleAgentPresentation), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.presentation()),
+            Presentation::Agent
+        );
+        assert!(
+            multi_workspace.read_with(&cx, |multi_workspace, _| multi_workspace.sidebar_open()),
+            "the action opens the threads sidebar"
+        );
+    }
+
+    #[test]
+    fn test_serialized_panel_presentation_round_trip() {
+        let serialized = SerializedAgentPanel {
+            selected_agent: None,
+            last_created_entry_kind: AgentPanelEntryKind::Thread,
+            last_active_thread: None,
+            last_active_terminal_id: None,
+            new_draft_thread_id: None,
+            presentation: Presentation::Agent,
+        };
+        let json = serde_json::to_string(&serialized).expect("serialize agent panel state");
+        assert!(json.contains("\"presentation\":\"agent\""), "{json}");
+
+        let round_trip: SerializedAgentPanel =
+            serde_json::from_str(&json).expect("deserialize agent panel state");
+        assert_eq!(round_trip.presentation, Presentation::Agent);
+
+        // Payloads written before Agent mode existed default to Assistant.
+        let legacy: SerializedAgentPanel = serde_json::from_str(r#"{"selected_agent":null}"#)
+            .expect("deserialize legacy agent panel state");
+        assert_eq!(legacy.presentation, Presentation::Assistant);
     }
 
     #[gpui::test]

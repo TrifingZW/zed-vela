@@ -216,6 +216,21 @@ pub struct AutoCompactSettingsContent {
 
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+pub struct AgentModeSettingsContent {
+    /// Whether to limit the conversation and composer width in Agent mode.
+    /// Unlike `limit_content_width`, this never applies to the panel toolbar.
+    ///
+    /// Default: true
+    pub limit_content_width: Option<bool>,
+    /// Maximum content width in Agent mode, in pixels. Content is centered
+    /// when the panel is wider than this value.
+    ///
+    /// Default: 760
+    pub max_content_width: Option<crate::PixelSetting>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct AgentSettingsContent {
     /// Whether the Agent is enabled.
     ///
@@ -282,6 +297,14 @@ pub struct AgentSettingsContent {
     ///
     /// Default: 850
     pub max_content_width: Option<crate::PixelSetting>,
+    /// Settings that apply only when the agent panel is in Agent mode.
+    ///
+    /// Agent mode presents the panel as a first-class agent surface: the panel
+    /// floats over the workspace inside a sharp, square-cornered frame with a
+    /// solid dark plane offset behind it, the Threads Sidebar opens, and the
+    /// message editor becomes a floating card. These settings are ignored in
+    /// Assistant mode.
+    pub agent_mode: Option<AgentModeSettingsContent>,
     /// The default model to use when creating new chats and for other features when a specific model is not specified.
     pub default_model: Option<LanguageModelSelection>,
     /// Model to use for subagents. Defaults to the parent thread's model and its

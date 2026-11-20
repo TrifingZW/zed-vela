@@ -635,6 +635,9 @@ mod tests {
                 default_width: px(300.),
                 position: settings::SidebarDockPosition::Left,
             },
+            agent_mode: agent_settings::AgentModeSettings {
+                max_content_width: Some(px(760.)),
+            },
             thinking_display: Default::default(),
             terminal_output_limit_bytes: agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
         }

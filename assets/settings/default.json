@@ -1227,6 +1227,21 @@
     // Maximum content width in pixels when limit_content_width is enabled.
     // Content will be centered within the panel.
     "max_content_width": 850,
+    // Settings that apply only when the agent panel is in Agent mode.
+    //
+    // Agent mode presents the panel as a first-class agent surface: the panel
+    // floats over the workspace inside a sharp, square-cornered frame with a
+    // solid dark plane offset behind it, the Threads Sidebar opens, and the
+    // message editor becomes a floating card. These settings are ignored in
+    // Assistant mode.
+    "agent_mode": {
+      // Whether to limit the conversation and composer width in Agent mode.
+      // Unlike `limit_content_width`, this never applies to the panel toolbar.
+      "limit_content_width": true,
+      // Maximum content width in pixels when limit_content_width is enabled.
+      // Content will be centered within the panel.
+      "max_content_width": 760,
+    },
     // The default model to use when creating new threads.
     "default_model": {
       // The provider to use.

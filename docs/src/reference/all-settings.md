@@ -145,6 +145,18 @@ To use a fixed reset width, disable flexible sizing in the Settings Editor. Or a
 
 See [Agent Panel visual customization](../visual-customization.md#agent-panel) for other panel appearance settings.
 
+### Agent Mode Content Width {#agent-panel-agent-mode-content-width}
+
+- Description: Maximum width of the conversation and composer while the agent panel is in Agent mode, centered when the panel is wider. Unlike `agent.max_content_width`, this never applies to the panel toolbar.
+- Setting: `agent.agent_mode.max_content_width`
+- Default: `760`
+
+### Agent Mode Limit Content Width {#agent-panel-agent-mode-limit-content-width}
+
+- Description: Whether to constrain the Agent mode conversation and composer to `agent.agent_mode.max_content_width`.
+- Setting: `agent.agent_mode.limit_content_width`
+- Default: `true`
+
 ### Threads Sidebar Position {#agent-threads-sidebar-position}
 
 - Description: Which side of the window displays the [Threads Sidebar](../ai/parallel-agents.md#threads-sidebar).
@@ -7079,6 +7091,8 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `max_idle_retained_threads`            | `5`                                             | Maximum eligible idle, reloadable threads retained in memory; `0` unloads every eligible idle thread.             |
 | `limit_content_width`                  | `true`                                          | Constrain and center panel content using `max_content_width`.                                                     |
 | `max_content_width`                    | `850`                                           | Content-width limit in pixels when `limit_content_width` is enabled.                                              |
+| `agent_mode.limit_content_width`       | `true`                                          | Constrain and center Agent mode content using `agent_mode.max_content_width`; never applies to the toolbar. |
+| `agent_mode.max_content_width`         | `760`                                           | Agent mode content-width limit in pixels when `agent_mode.limit_content_width` is enabled.            |
 | `default_model.provider`               | `"zed.dev"`                                     | Provider of the default model for new threads.                                                                    |
 | `default_model.model`                  | `"claude-sonnet-4"`                             | Default model for new threads.                                                                                    |
 | `default_model.enable_thinking`        | `false`                                         | Enable thinking for the default model.                                                                            |

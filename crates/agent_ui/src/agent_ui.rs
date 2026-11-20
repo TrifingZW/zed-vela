@@ -49,8 +49,8 @@ use editor::{Editor, scroll::Autoscroll};
 use feature_flags::FeatureFlagAppExt as _;
 use fs::Fs;
 use gpui::{
-    Action, App, Context, Entity, ImageSource, ReadGlobal as _, Resource, SharedString, SharedUri,
-    TaskExt, Window, actions,
+    Action, App, Context, Entity, ImageSource, Pixels, ReadGlobal as _, Resource, SharedString,
+    SharedUri, TaskExt, Window, actions,
 };
 use language::{
     LanguageRegistry,
@@ -288,6 +288,44 @@ pub(crate) fn agent_sidebar_side(cx: &App) -> &'static str {
     }
 }
 
+/// How the agent panel presents itself inside its workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Presentation {
+    /// The agent panel behaves as a docked assistant: no automatic zoom or
+    /// threads sidebar, the composer is attached to the panel bottom, and the
+    /// `agent.limit_content_width` settings apply.
+    #[default]
+    Assistant,
+    /// The agent panel presents as a first-class agent app: it floats over the
+    /// workspace inside a sharp, square-cornered frame with a solid dark plane
+    /// offset behind it, the threads sidebar opens, and the message editor
+    /// becomes a floating card. The `agent.agent_mode` settings apply, and the
+    /// panel toolbar is never width-limited.
+    Agent,
+}
+
+impl Presentation {
+    /// The maximum width conversation content is constrained to in this
+    /// presentation. The panel toolbar is never constrained in Agent mode.
+    pub(crate) fn content_width(self, cx: &App) -> Option<Pixels> {
+        match self {
+            Presentation::Assistant => AgentSettings::get_global(cx).max_content_width,
+            Presentation::Agent => AgentSettings::get_global(cx).agent_mode.max_content_width,
+        }
+    }
+
+    /// The maximum width for toolbar-like surfaces in this presentation.
+    /// Agent mode keeps these surfaces unconstrained so their children span
+    /// the same width as the toolbar container.
+    pub(crate) fn toolbar_content_width(self, cx: &App) -> Option<Pixels> {
+        match self {
+            Presentation::Assistant => self.content_width(cx),
+            Presentation::Agent => None,
+        }
+    }
+}
+
 actions!(
     agent,
     [
@@ -400,6 +438,12 @@ actions!(
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
         NewTerminalThread,
+        /// Switches the agent panel between Assistant mode and Agent mode.
+        ///
+        /// Agent mode presents the panel as a first-class agent surface: the
+        /// panel floats over the workspace, the Threads Sidebar opens, and the
+        /// message editor becomes a floating card.
+        ToggleAgentPresentation,
     ]
 );
 
@@ -1211,6 +1255,9 @@ mod tests {
                 auto_open: true,
                 default_width: px(300.),
                 position: settings::SidebarDockPosition::Left,
+            },
+            agent_mode: agent_settings::AgentModeSettings {
+                max_content_width: Some(px(760.)),
             },
             thinking_display: Default::default(),
             terminal_output_limit_bytes: agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,

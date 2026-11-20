@@ -31,6 +31,22 @@ pub enum PanelEvent {
     Close,
 }
 
+/// How the workspace renders the padding around a zoomed panel's overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelZoomStyle {
+    /// Keep a sliver of padding on the side opposite the panel's dock, so the
+    /// panel reads as having grown out of that dock. This is the default for
+    /// every panel.
+    #[default]
+    DockAdjacent,
+    /// Float as a sharp, Swiss-style frame: square corners around a 16px
+    /// inset, with a solid dark plane offset by 8px underneath that reads as a
+    /// second physical layer. Unlike `DockAdjacent` and the editor's zoomed
+    /// pane, the frame is deliberately graphic rather than a plain padded
+    /// rectangle.
+    Framed,
+}
+
 pub use proto::PanelId;
 
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
@@ -81,6 +97,10 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
         false
     }
     fn set_zoomed(&mut self, _zoomed: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
+    /// Controls how the workspace frames this panel while it is zoomed.
+    fn zoom_style(&self, _window: &Window, _cx: &App) -> PanelZoomStyle {
+        PanelZoomStyle::DockAdjacent
+    }
     fn set_active(&mut self, _active: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
     fn pane(&self) -> Option<Entity<Pane>> {
         None
@@ -109,6 +129,7 @@ pub trait PanelHandle: Send + Sync {
     fn set_position(&self, position: DockPosition, window: &mut Window, cx: &mut App);
     fn is_zoomed(&self, window: &Window, cx: &App) -> bool;
     fn set_zoomed(&self, zoomed: bool, window: &mut Window, cx: &mut App);
+    fn zoom_style(&self, window: &Window, cx: &App) -> PanelZoomStyle;
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
     fn remote_id(&self) -> Option<proto::PanelId>;
     fn pane(&self, cx: &App) -> Option<Entity<Pane>>;
@@ -181,6 +202,10 @@ where
 
     fn set_zoomed(&self, zoomed: bool, window: &mut Window, cx: &mut App) {
         self.update(cx, |this, cx| this.set_zoomed(zoomed, window, cx))
+    }
+
+    fn zoom_style(&self, window: &Window, cx: &App) -> PanelZoomStyle {
+        self.read(cx).zoom_style(window, cx)
     }
 
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App) {
@@ -973,6 +998,14 @@ impl Dock {
         }
     }
 
+    /// Looks up a panel hosted by this dock, zoomed or not, by its entity id.
+    pub(crate) fn panel_with_id(&self, id: EntityId) -> Option<&Arc<dyn PanelHandle>> {
+        self.panel_entries
+            .iter()
+            .find(|entry| entry.panel.panel_id() == id)
+            .map(|entry| &entry.panel)
+    }
+
     /// Panel buttons focus this before dispatching their action. A zoomed panel isn't rendered
     /// inside its dock, so the dock's own handle would be outside the frame and the action dropped.
     pub(crate) fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
@@ -1601,6 +1634,7 @@ pub mod test {
     pub struct TestPanel {
         pub position: DockPosition,
         pub zoomed: bool,
+        pub zoom_style: PanelZoomStyle,
         pub active: bool,
         /// Keeps track of the values provided to [`Self::set_active`], to allow
         /// inspecting whether the panel was activated or deactivated.
@@ -1621,6 +1655,7 @@ pub mod test {
             Self {
                 position,
                 zoomed: false,
+                zoom_style: PanelZoomStyle::DockAdjacent,
                 active: false,
                 activation_history: Vec::new(),
                 focus_handle: cx.focus_handle(),
@@ -1740,6 +1775,10 @@ pub mod test {
 
         fn set_zoomed(&mut self, zoomed: bool, _window: &mut Window, _cx: &mut Context<Self>) {
             self.zoomed = zoomed;
+        }
+
+        fn zoom_style(&self, _window: &Window, _cx: &App) -> PanelZoomStyle {
+            self.zoom_style
         }
 
         fn set_active(&mut self, active: bool, _window: &mut Window, _cx: &mut Context<Self>) {

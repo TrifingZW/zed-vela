@@ -1,5 +1,5 @@
 use crate::{
-    CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
+    CycleResponseSpeed, DEFAULT_THREAD_TITLE, Presentation, SelectPermissionGranularity,
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
@@ -74,6 +74,14 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
 /// Most agents echo an accepted prompt almost immediately, so the in-flight status row
 /// only appears for submissions that stay unsettled long enough to be worth reporting.
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
+
+/// Horizontal inset of a user message bubble inside the content column. The
+/// Agent mode composer card uses the same inset so its edges line up with the
+/// bubbles above it.
+pub(crate) const USER_MESSAGE_HORIZONTAL_INSET: gpui::Rems = rems(0.5);
+
+/// Horizontal inset of the assistant message body inside the content column.
+pub(crate) const ASSISTANT_MESSAGE_HORIZONTAL_INSET: gpui::Pixels = px(20.);
 
 const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/articles/15425996-data-retention-practices-for-mythos-class-models";
 
@@ -1316,6 +1324,16 @@ impl ThreadView {
             .recoverable_submissions()
             .map(|(submission_id, _)| submission_id)
             .collect();
+
+        // The composer chrome and content width depend on the owning panel's
+        // presentation, so re-render when it switches modes.
+        if let Some(agent_panel) = workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<crate::AgentPanel>(cx))
+        {
+            subscriptions.push(cx.observe(&agent_panel, |_, _, cx| cx.notify()));
+        }
+
         let mut this = Self {
             root_thread_id,
             session_id,
@@ -4195,7 +4213,16 @@ impl ThreadView {
         let edits_expanded = self.edits_expanded;
         let queue_expanded = self.queue_expanded;
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        // In Agent mode the activity bar is the top section of the composer
+        // card, which supplies the background, border, rounding, and shadow
+        // itself and limits the width.
+        let presentation = self.presentation(cx);
+        let standalone = presentation == Presentation::Assistant;
+        let max_content_width = if standalone {
+            presentation.content_width(cx)
+        } else {
+            None
+        };
         // Drop shadows have no opaque surface to blend into on a transparent
         // window, so they render as a dark halo; only apply them when opaque.
         let opaque_window =
@@ -4212,16 +4239,22 @@ impl ThreadView {
                     .flex_shrink_1()
                     .flex_grow_0()
                     .max_w_full()
-                    .bg(self.activity_bar_bg(cx))
-                    .border_2()
-                    .border_b_0()
-                    .border_color(cx.theme().colors().border)
-                    .rounded_t_md()
-                    .when(opaque_window, |this| {
-                        this.shadow(vec![
-                            gpui::BoxShadow::new(px(1.), px(-1.), gpui::black().opacity(0.12))
-                                .blur_radius(px(2.)),
-                        ])
+                    .when(standalone, |this| {
+                        this.bg(self.activity_bar_bg(cx))
+                            .border_2()
+                            .border_b_0()
+                            .border_color(cx.theme().colors().border)
+                            .rounded_t_md()
+                            .when(opaque_window, |this| {
+                                this.shadow(vec![
+                                    gpui::BoxShadow::new(
+                                        px(1.),
+                                        px(-1.),
+                                        gpui::black().opacity(0.12),
+                                    )
+                                    .blur_radius(px(2.)),
+                                ])
+                            })
                     })
                     .when_some(awaiting_permission, |this, element| this.child(element))
                     .when(
@@ -5630,7 +5663,9 @@ impl ThreadView {
                 .subagent_association()
                 .is_none_or(|association| association.can_cancel);
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        // This title bar stands in for the panel toolbar for subagent threads,
+        // so it follows the toolbar's width rules for the current presentation.
+        let max_content_width = self.presentation(cx).toolbar_content_width(cx);
 
         Some(
             h_flex()
@@ -5735,9 +5770,18 @@ impl ThreadView {
             (IconName::Maximize, "Expand Message Editor")
         };
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let presentation = self.presentation(cx);
+        let standalone = presentation == Presentation::Assistant;
+        let max_content_width = if standalone {
+            presentation.content_width(cx)
+        } else {
+            None
+        };
         let has_messages = self.has_visible_conversation(cx);
-        let fills_container = !has_messages || editor_expanded;
+        // In Assistant mode an empty panel is filled by the composer. In Agent
+        // mode the composer is a card that hugs its content; only an expanded
+        // editor fills its container in either mode.
+        let fills_container = editor_expanded || (standalone && !has_messages);
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
@@ -5758,17 +5802,20 @@ impl ThreadView {
 
         h_flex()
             .py_2()
-            .bg(editor_bg_color)
+            .when(standalone, |this| this.bg(editor_bg_color))
             .justify_center()
             .on_action(cx.listener(Self::handle_message_editor_move_up))
             .map(|this| {
                 if has_messages {
                     this.on_action(cx.listener(Self::expand_message_editor))
-                        .border_t_2()
-                        .border_color(cx.theme().colors().border)
+                        .when(standalone, |this| {
+                            this.border_t_2().border_color(cx.theme().colors().border)
+                        })
                         .when(editor_expanded, |this| this.h(vh(0.8, window)))
-                } else {
+                } else if standalone {
                     this.flex_1().size_full()
+                } else {
+                    this
                 }
             })
             .child(
@@ -5928,6 +5975,72 @@ impl ThreadView {
                 })
                 .into_any_element(),
         )
+    }
+
+    /// Renders the Agent mode composer as a floating, rounded card: a centered
+    /// column aligned with the user message bubbles, hugging its content when
+    /// the thread is empty and resting against the conversation otherwise. The
+    /// card bundles the activity bar (permissions, plan, edits, queue) and the
+    /// message editor, which both drop their standalone chrome in this mode. It
+    /// has no top margin: an upward-cast shadow colored like the panel surface
+    /// acts as a fade scrim, so content approaching the card dissolves into the
+    /// background while empty space above it is unaffected.
+    fn render_agent_composer_card(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Use the same horizontal inset as a user message bubble so the card's
+        // edges line up with the bubbles above it. Applying the inset to both
+        // this container and the max width keeps the widths equal whether or
+        // not content width limiting is enabled.
+        let card_inset = USER_MESSAGE_HORIZONTAL_INSET;
+        let max_content_width = self
+            .presentation(cx)
+            .content_width(cx)
+            .map(|width| width - card_inset.to_pixels(window.rem_size()) * 2.);
+        let has_messages = self.has_visible_conversation(cx);
+        let activity_bar = self.render_activity_bar(window, cx);
+        let editor = self.render_message_editor(window, cx);
+
+        // Drop shadows have no opaque surface to blend into on a transparent
+        // window, so they render as a halo; only apply them when opaque.
+        let opaque_window =
+            cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
+        // The surface behind the conversation. Coloring the shadow with it
+        // turns the shadow into a fade scrim: it disappears over empty panel
+        // background but dissolves conversation content into that background
+        // where content actually sits under it.
+        let surface_color = cx.theme().colors().panel_background;
+
+        h_flex()
+            .w_full()
+            .when(!has_messages, |this| this.flex_1().items_center())
+            .when(has_messages, |this| this.flex_none())
+            .justify_center()
+            .px(card_inset)
+            .pb_3()
+            .child(
+                v_flex()
+                    .debug_selector(|| "agent-composer-card".into())
+                    .w_full()
+                    .when_some(max_content_width, |this, max_w| this.max_w(max_w))
+                    .max_h_full()
+                    .overflow_hidden()
+                    .bg(cx.theme().colors().editor_background)
+                    .border_2()
+                    .border_color(cx.theme().colors().border)
+                    .rounded_lg()
+                    .when(opaque_window, |this| {
+                        this.shadow(vec![
+                            gpui::BoxShadow::new(px(0.), px(-6.), surface_color)
+                                .blur_radius(px(16.)),
+                        ])
+                    })
+                    .children(activity_bar)
+                    .child(editor),
+            )
+            .into_any_element()
     }
 
     fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -7722,8 +7835,19 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 }
 
 impl ThreadView {
+    /// The presentation of the agent panel hosting this thread. Falls back to
+    /// `Assistant` when the panel cannot be found (for example when the view is
+    /// rendered outside a workspace).
+    fn presentation(&self, cx: &App) -> Presentation {
+        self.workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<crate::AgentPanel>(cx))
+            .map(|panel| panel.read(cx).presentation())
+            .unwrap_or(Presentation::Assistant)
+    }
+
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = self.presentation(cx).content_width(cx);
         let centered_container = move |content: AnyElement| {
             h_flex().w_full().justify_center().child(
                 div()
@@ -7823,7 +7947,7 @@ impl ThreadView {
                         }
                     })
                     .pb_3()
-                    .px_2()
+                    .px(USER_MESSAGE_HORIZONTAL_INSET)
                     .gap_1p5()
                     .w_full()
                     .child(
@@ -7992,7 +8116,7 @@ impl ThreadView {
                     Empty.into_any()
                 } else {
                     v_flex()
-                        .px_5()
+                        .px(ASSISTANT_MESSAGE_HORIZONTAL_INSET)
                         .py_1p5()
                         .when(is_thread_bottom, |this| this.pb_4())
                         .w_full()
@@ -14329,6 +14453,7 @@ impl Render for ThreadView {
         // renders (settings, connection state, feature flags).
         self.sync_local_commands(cx);
 
+        let presentation = self.presentation(cx);
         let has_messages = self.has_visible_conversation(cx);
         let list_state = self.list_state.clone();
 
@@ -14672,7 +14797,11 @@ impl Render for ThreadView {
             )
             .child(conversation)
             .children(self.render_multi_root_callout(cx))
-            .children(self.render_activity_bar(window, cx))
+            .children(match presentation {
+                Presentation::Assistant => self.render_activity_bar(window, cx),
+                // In Agent mode the activity bar is part of the composer card.
+                Presentation::Agent => None,
+            })
             .when_some(
                 self.render_recoverable_submissions(cx),
                 |this, submissions| this.child(submissions),
@@ -14698,7 +14827,10 @@ impl Render for ThreadView {
             )
             .children(self.render_token_limit_callout(cx))
             .children(self.render_request_elicitations(cx))
-            .child(self.render_message_editor(window, cx))
+            .child(match presentation {
+                Presentation::Assistant => self.render_message_editor(window, cx),
+                Presentation::Agent => self.render_agent_composer_card(window, cx),
+            })
     }
 }
 

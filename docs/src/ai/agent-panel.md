@@ -29,6 +29,15 @@ The sections below cover what you can do from here.
 > Note that some Agent Panel features may not be available for every External Agent. Restoring threads from history, token usage display, and similar features depend on the agent integration.
 > Their availability varies depending on the agent.
 
+### Assistant Mode and Agent Mode {#modes}
+
+The Agent Panel has two presentation modes. Toggle them with the agent-mode button in the panel toolbar, next to Full Screen, or with the {#action agent::ToggleAgentPresentation} action.
+
+- **Assistant Mode** is the default: the panel stays docked beside your editor and behaves as an assistant you consult while you work. The settings under `agent.limit_content_width` and `agent.max_content_width` apply to it.
+- **Agent Mode** presents the panel as a first-class agent surface: the panel floats over the workspace inside a sharp, square-cornered frame with a solid dark plane offset behind it, the [Threads Sidebar](./parallel-agents.md#threads-sidebar) opens so you can move between threads, and the message editor becomes a floating card. It is still a complete Zed editor — your project panel, terminal, and editor panes remain available; exit Agent Mode (or press {#kb workspace::ToggleZoom}) to return to them.
+
+Agent Mode remembers its state per workspace across restarts. Its conversation and composer width is configured separately with `agent.agent_mode.limit_content_width` and `agent.agent_mode.max_content_width`. Unlike `agent.limit_content_width`, these settings never constrain the panel toolbar.
+
 ### Creating New Threads {#new-thread}
 
 By default, the Agent Panel uses Zed's first-party agent.

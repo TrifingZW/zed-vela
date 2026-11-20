@@ -220,6 +220,7 @@ pub struct AgentSettings {
     pub flexible: bool,
     pub max_idle_retained_threads: usize,
     pub threads_sidebar: ThreadsSidebarSettings,
+    pub agent_mode: AgentModeSettings,
     pub default_width: Pixels,
     pub default_height: Pixels,
     pub max_content_width: Option<Pixels>,
@@ -264,6 +265,13 @@ pub struct ThreadsSidebarSettings {
     pub auto_open: bool,
     pub position: SidebarDockPosition,
     pub default_width: Pixels,
+}
+
+/// Settings that only apply while the agent panel is presented in Agent mode.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AgentModeSettings {
+    /// `None` when content-width limiting is disabled for Agent mode.
+    pub max_content_width: Option<Pixels>,
 }
 
 impl AgentSettings {
@@ -770,6 +778,7 @@ impl Settings for AgentSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let agent = content.agent.clone().unwrap();
         let threads_sidebar = agent.threads_sidebar.unwrap();
+        let agent_mode = agent.agent_mode.unwrap();
         Self {
             enabled: agent.enabled.unwrap(),
             button: agent.button.unwrap(),
@@ -792,6 +801,13 @@ impl Settings for AgentSettings {
                 Some(agent.max_content_width.unwrap().into_gpui())
             } else {
                 None
+            },
+            agent_mode: AgentModeSettings {
+                max_content_width: if agent_mode.limit_content_width.unwrap() {
+                    Some(agent_mode.max_content_width.unwrap().into_gpui())
+                } else {
+                    None
+                },
             },
             flexible: agent.flexible.unwrap(),
             default_model: Some(agent.default_model.unwrap()),

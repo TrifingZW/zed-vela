@@ -299,11 +299,11 @@ pub struct AgentSettingsContent {
     pub max_content_width: Option<crate::PixelSetting>,
     /// Settings that apply only when the agent panel is in Agent mode.
     ///
-    /// Agent mode presents the panel as a first-class agent surface: the panel
-    /// floats over the workspace inside a sharp, square-cornered frame with a
-    /// solid dark plane offset behind it, the Threads Sidebar opens, and the
-    /// message editor becomes a floating card. These settings are ignored in
-    /// Assistant mode.
+    /// Agent mode presents the panel as a first-class agent surface: it takes
+    /// over the workspace inside a sharp, square-cornered frame with a solid
+    /// dark plane offset behind it, so the workspace's editor panes and docks
+    /// are cleared. The Threads Sidebar opens and the message editor becomes a
+    /// floating card. These settings are ignored in Assistant mode.
     pub agent_mode: Option<AgentModeSettingsContent>,
     /// The default model to use when creating new chats and for other features when a specific model is not specified.
     pub default_model: Option<LanguageModelSelection>,

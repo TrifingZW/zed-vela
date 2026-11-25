@@ -20,6 +20,12 @@ Zed Vela 是 Zed 编辑器的一个分支，具有树图上下文管理，独立
 
 ## 行为
 
+### Agent 模式
+
+- 进入 Agent 模式后工作区的编辑器、项目面板与停靠区不再渲染，只保留 Agent 面板与线程侧栏
+
+### 与官方 Zed 混用
+
 与官方 Zed 混用时，请留意以下数据归属：
 
 - 用户目录未改名（Windows 下为 `%APPDATA%\Zed` 与 `%LOCALAPPDATA%\Zed`），settings.json、键位、线程数据库、扩展与语言服务器均与官方共用

@@ -39,11 +39,13 @@ pub enum PanelZoomStyle {
     /// every panel.
     #[default]
     DockAdjacent,
-    /// Float as a sharp, Swiss-style frame: square corners around a 16px
-    /// inset, with a solid dark plane offset by 8px underneath that reads as a
-    /// second physical layer. Unlike `DockAdjacent` and the editor's zoomed
-    /// pane, the frame is deliberately graphic rather than a plain padded
-    /// rectangle.
+    /// Take over the workspace area: while this panel is zoomed its workspace's
+    /// editor panes and docks are not rendered, so the panel is the only
+    /// surface in the workspace. The panel itself floats as a sharp,
+    /// Swiss-style frame: square corners around a 16px inset, with a solid dark
+    /// plane offset by 8px underneath that reads as a second physical layer.
+    /// Unlike `DockAdjacent` and the editor's zoomed pane, the frame is
+    /// deliberately graphic rather than a plain padded rectangle.
     Framed,
 }
 

@@ -3938,9 +3938,10 @@ impl AgentPanel {
     /// Switches between Assistant mode and Agent mode.
     ///
     /// Assistant mode is the docked, editor-first presentation. Agent mode
-    /// zooms the panel into a sharp, square-cornered frame over the workspace,
-    /// opens the threads sidebar, and switches the panel to its agent-first
-    /// chrome. The panel keeps all of its functionality in both modes.
+    /// takes over the workspace: the editor panes and docks are cleared and the
+    /// panel floats inside a sharp, square-cornered frame. It also opens the
+    /// threads sidebar and switches the panel to its agent-first chrome. The
+    /// panel keeps all of its functionality in both modes.
     ///
     /// Callers must not hold an update on the workspace: entering or leaving
     /// Agent mode zooms the panel and toggles the threads sidebar, both of

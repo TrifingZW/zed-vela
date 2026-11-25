@@ -297,11 +297,12 @@ pub(crate) enum Presentation {
     /// `agent.limit_content_width` settings apply.
     #[default]
     Assistant,
-    /// The agent panel presents as a first-class agent app: it floats over the
+    /// The agent panel presents as a first-class agent app: it takes over the
     /// workspace inside a sharp, square-cornered frame with a solid dark plane
-    /// offset behind it, the threads sidebar opens, and the message editor
-    /// becomes a floating card. The `agent.agent_mode` settings apply, and the
-    /// panel toolbar is never width-limited.
+    /// offset behind it, so the workspace's editor panes and docks are cleared.
+    /// The threads sidebar opens and the message editor becomes a floating
+    /// card. The `agent.agent_mode` settings apply, and the panel toolbar is
+    /// never width-limited.
     Agent,
 }
 
@@ -441,8 +442,8 @@ actions!(
         /// Switches the agent panel between Assistant mode and Agent mode.
         ///
         /// Agent mode presents the panel as a first-class agent surface: the
-        /// panel floats over the workspace, the Threads Sidebar opens, and the
-        /// message editor becomes a floating card.
+        /// workspace's editor panes and docks are cleared, the Threads Sidebar
+        /// opens, and the message editor becomes a floating card.
         ToggleAgentPresentation,
     ]
 );

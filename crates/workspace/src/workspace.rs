@@ -10305,6 +10305,10 @@ impl Render for Workspace {
         let centered_paddings = render_centered_paddings(pad_center_pane);
         let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
         let zoomed_panel_style = self.zoomed_panel_style(window, cx);
+        // An agent-surface zoom replaces the workspace instead of floating over
+        // it, so the editor panes and docks stay out of the render tree while
+        // the panel is zoomed.
+        let zoomed_panel_replaces_workspace = zoomed_panel_style == PanelZoomStyle::Framed;
         let ui_font = theme_settings::setup_ui_font(window, cx);
 
         let theme = cx.theme().clone();
@@ -10479,7 +10483,7 @@ impl Render for Workspace {
                                 ))
                             })
                             .child({
-                                match bottom_dock_layout {
+                                let content = match bottom_dock_layout {
                                     BottomDockLayout::Full => div()
                                         .flex()
                                         .flex_col()
@@ -10718,6 +10722,13 @@ impl Render for Workspace {
                                             window,
                                             cx,
                                         )),
+                                };
+                                if zoomed_panel_replaces_workspace {
+                                    div()
+                                        .debug_selector(|| "workspace_cleared".into())
+                                        .size_full()
+                                } else {
+                                    content.debug_selector(|| "workspace_content".into())
                                 }
                             })
                             .children(self.zoomed.as_ref().and_then(|view| {
@@ -17365,6 +17376,14 @@ mod tests {
                         "the second plane should be offset equally on all sides ({edge}): plane {plane:?}, overlay {overlay:?}"
                     );
                 }
+                assert!(
+                    cx.debug_bounds("workspace_content").is_none(),
+                    "a framed zoom should not render the workspace's editor panes or docks"
+                );
+                assert!(
+                    cx.debug_bounds("workspace_cleared").is_some(),
+                    "a framed zoom should leave a cleared workspace surface"
+                );
             }
             ZoomOverlayPadding::DockAdjacentRight => {
                 assert!(
@@ -17384,6 +17403,14 @@ mod tests {
                 assert!(
                     cx.debug_bounds("zoomed_panel_frame_plane").is_none(),
                     "a dock-adjacent zoom should not render the second plane"
+                );
+                assert!(
+                    cx.debug_bounds("workspace_content").is_some(),
+                    "a dock-adjacent zoom should keep rendering the workspace"
+                );
+                assert!(
+                    cx.debug_bounds("workspace_cleared").is_none(),
+                    "a dock-adjacent zoom should not clear the workspace"
                 );
             }
         }

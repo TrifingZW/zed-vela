@@ -9026,6 +9026,14 @@ mod tests {
             "the card aligns with the user message bubbles: {card:?}"
         );
 
+        let editor = cx
+            .debug_bounds("message-editor")
+            .expect("Agent mode renders the composer's message editor");
+        assert!(
+            editor.size.height > px(0.),
+            "an empty thread keeps a visible editor in Agent mode: {editor:?}"
+        );
+
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.toggle_presentation(window, cx);
         });

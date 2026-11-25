@@ -1325,13 +1325,17 @@ impl ThreadView {
             .map(|(submission_id, _)| submission_id)
             .collect();
 
-        // The composer chrome and content width depend on the owning panel's
-        // presentation, so re-render when it switches modes.
+        // The composer chrome, content width, and editor mode depend on the
+        // owning panel's presentation, so re-render and re-sync when it switches
+        // modes.
         if let Some(agent_panel) = workspace
             .upgrade()
             .and_then(|workspace| workspace.read(cx).panel::<crate::AgentPanel>(cx))
         {
-            subscriptions.push(cx.observe(&agent_panel, |_, _, cx| cx.notify()));
+            subscriptions.push(cx.observe(&agent_panel, |this, _, cx| {
+                this.sync_editor_mode(cx);
+                cx.notify();
+            }));
         }
 
         let mut this = Self {
@@ -9056,13 +9060,19 @@ impl ThreadView {
             self.editor_expanded = false;
         }
 
+        // In Assistant mode an empty thread fills the panel with a full-height
+        // editor. The Agent mode composer is a card sized by its content, where
+        // a full-height editor would collapse to nothing, so it always sizes to
+        // its lines instead.
+        let fills_panel = self.presentation(cx) == Presentation::Assistant;
+
         let mode = if self.editor_expanded {
             EditorMode::Full {
                 scale_ui_elements_with_buffer_font_size: false,
                 show_active_line_background: false,
                 sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
             }
-        } else if v2_empty_state {
+        } else if v2_empty_state && fills_panel {
             EditorMode::Full {
                 scale_ui_elements_with_buffer_font_size: false,
                 show_active_line_background: false,

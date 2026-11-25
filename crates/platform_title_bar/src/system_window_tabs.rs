@@ -474,7 +474,7 @@ impl Render for SystemWindowTabs {
             .child(
                 h_flex()
                     .h_full()
-                    .px(DynamicSpacing::Base06.rems(cx))
+                    .px(DynamicSpacing::Base04.rems(cx))
                     .border_t_2()
                     .border_l_2()
                     .border_color(cx.theme().colors().border)

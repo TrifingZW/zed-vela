@@ -387,7 +387,13 @@ impl LanguageModel {
     }
 
     pub fn supports_split_token_display(&self) -> bool {
+        // Zed Vela: also enable split token rings for models that report a
+        // usable output limit, without changing provider-declared capabilities.
         self.supports_split_token_display
+            || (self.max_input_tokens > 0
+                && self
+                    .max_output_tokens
+                    .is_some_and(|limit| limit > 0 && limit < self.max_token_count))
     }
 
     pub fn max_token_count(&self) -> u64 {
@@ -757,5 +763,62 @@ impl LanguageModelCostInfo {
         } else {
             SharedString::from(format!("{:.2}", cost))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_with_limits(max_token_count: u64, max_output_tokens: Option<u64>) -> LanguageModel {
+        LanguageModel {
+            max_output_tokens,
+            ..LanguageModel::new(
+                LanguageModelId::from("test-model".to_string()),
+                LanguageModelName::from("Test Model".to_string()),
+                LanguageModelProviderId::from("test-provider".to_string()),
+                LanguageModelProviderName::from("Test Provider".to_string()),
+                "test-model",
+                max_token_count,
+            )
+        }
+    }
+
+    #[test]
+    fn split_token_display_uses_a_usable_output_limit() {
+        for (max_token_count, max_output_tokens, expected) in [
+            (1_000_000, Some(384_000), true),
+            (1_000_000, Some(999_999), true),
+            (1_000_000, None, false),
+            (1_000_000, Some(0), false),
+            (1_000_000, Some(1_000_000), false),
+            (1_000_000, Some(1_000_001), false),
+            (0, Some(1), false),
+        ] {
+            let model = model_with_limits(max_token_count, max_output_tokens);
+            assert_eq!(
+                model.supports_split_token_display(),
+                expected,
+                "context={max_token_count}, output={max_output_tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_token_display_requires_positive_input_capacity() {
+        let model = LanguageModel {
+            max_input_tokens: 0,
+            ..model_with_limits(1_000_000, Some(384_000))
+        };
+        assert!(!model.supports_split_token_display());
+    }
+
+    #[test]
+    fn provider_declared_split_token_display_still_wins() {
+        let model = LanguageModel {
+            supports_split_token_display: true,
+            ..model_with_limits(1_000_000, None)
+        };
+        assert!(model.supports_split_token_display());
     }
 }

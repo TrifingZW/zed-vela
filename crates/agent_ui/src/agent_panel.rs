@@ -6239,7 +6239,11 @@ impl AgentPanel {
 
                             menu = menu
                                 .separator()
-                                .action("Profiles", Box::new(ManageProfiles::default()));
+                                .action("Profiles", Box::new(ManageProfiles::default()))
+                                .action(
+                                    "Configure Models",
+                                    Box::new(zed_actions::agent::ConfigureModels),
+                                );
                         }
 
                         menu = menu

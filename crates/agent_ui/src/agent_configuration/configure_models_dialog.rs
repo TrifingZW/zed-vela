@@ -12,6 +12,7 @@ use std::{collections::HashSet, sync::Arc};
 use collections::HashMap;
 use convert_case::{Case, Casing};
 use editor::Editor;
+use fs::Fs;
 use gpui::{
     AnyElement, AnyView, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle,
     Subscription, Task, prelude::*,
@@ -28,7 +29,8 @@ use language_model::{
 use language_models::{
     AllLanguageModelSettings,
     provider::api_compatible::{
-        CompatibleProviderFlavor, FetchedModel, fetch_models as fetch_compatible_models,
+        CompatibleProviderFlavor, FetchedModel, FetchedModelMetadata,
+        fetch_models_with_metadata as fetch_compatible_models,
     },
 };
 use settings::{
@@ -534,7 +536,7 @@ fn apply_fetched_models(
         if !existing_names.insert(fetched_model.name.clone()) {
             continue;
         }
-        let model = ModelInput::new(window, cx);
+        let mut model = ModelInput::new(window, cx);
         let name = fetched_model.name;
         model
             .name
@@ -544,9 +546,76 @@ fn apply_fetched_models(
                 .display_name
                 .update(cx, |editor, cx| editor.set_text(display_name, window, cx));
         }
+        apply_fetched_model_metadata(&mut model, &fetched_model.metadata, form.kind, window, cx);
         form.models.push(model);
     }
     form.fetch_models_error = None;
+}
+
+/// Fills a newly added model row with the limits and capabilities found for
+/// it. Existing rows and values the user typed are never passed to this
+/// function, so every field here starts from the row defaults.
+fn apply_fetched_model_metadata(
+    model: &mut ModelInput,
+    metadata: &FetchedModelMetadata,
+    kind: CompatibleProviderKind,
+    window: &mut Window,
+    cx: &mut Context<ConfigureModelsDialog>,
+) {
+    if let Some(context_window) = metadata.context_window {
+        model.max_tokens.update(cx, |editor, cx| {
+            editor.set_text(context_window.to_string(), window, cx)
+        });
+    }
+    if let Some(max_output_tokens) = metadata.max_output_tokens {
+        model.max_output_tokens.update(cx, |editor, cx| {
+            editor.set_text(max_output_tokens.to_string(), window, cx)
+        });
+    }
+    if let Some(supports_tools) = metadata.supports_tools {
+        model.supports_tools = supports_tools.into();
+    }
+    if metadata.supports_images == Some(true) {
+        model.supports_images = ToggleState::Selected;
+    }
+
+    // Anthropic-compatible providers need a choice between budget and adaptive
+    // thinking that the catalog cannot make for a proxy, so Mode stays Default.
+    if kind == CompatibleProviderKind::OpenAi
+        && metadata.reasoning == Some(true)
+        && let Some(effort) = preferred_reasoning_effort(&metadata.reasoning_efforts)
+    {
+        model.supports_thinking = ToggleState::Selected;
+        model.reasoning_effort = effort;
+    }
+}
+
+fn preferred_reasoning_effort(efforts: &[String]) -> Option<OpenAiReasoningEffort> {
+    const PREFERENCE: [OpenAiReasoningEffort; 6] = [
+        OpenAiReasoningEffort::Medium,
+        OpenAiReasoningEffort::High,
+        OpenAiReasoningEffort::Low,
+        OpenAiReasoningEffort::Minimal,
+        OpenAiReasoningEffort::XHigh,
+        OpenAiReasoningEffort::Max,
+    ];
+
+    let supported = efforts
+        .iter()
+        .filter_map(|effort| match effort.as_str() {
+            "minimal" => Some(OpenAiReasoningEffort::Minimal),
+            "low" => Some(OpenAiReasoningEffort::Low),
+            "medium" => Some(OpenAiReasoningEffort::Medium),
+            "high" => Some(OpenAiReasoningEffort::High),
+            "xhigh" | "x-high" => Some(OpenAiReasoningEffort::XHigh),
+            "max" => Some(OpenAiReasoningEffort::Max),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    PREFERENCE
+        .into_iter()
+        .find(|preferred| supported.contains(preferred))
 }
 
 fn set_fetch_models_result(
@@ -1306,6 +1375,8 @@ impl ConfigureModelsDialog {
             CompatibleProviderKind::Anthropic => CompatibleProviderFlavor::Anthropic,
         };
         let client = cx.http_client();
+        let fs = <dyn Fs>::global(cx);
+        let executor = cx.background_executor().clone();
 
         form.fetch_models_in_progress = true;
         form.fetch_models_error = None;
@@ -1346,6 +1417,8 @@ impl ConfigureModelsDialog {
                 .background_spawn(async move {
                     fetch_compatible_models(
                         client,
+                        fs,
+                        executor,
                         flavor,
                         &api_url,
                         api_key.as_deref(),

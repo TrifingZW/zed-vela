@@ -5,8 +5,11 @@ use anyhow::{Context as _, Result};
 use collections::HashSet;
 use convert_case::{Case, Casing};
 use credentials_provider::CredentialsProvider;
+use fs::Fs;
 use futures::AsyncReadExt;
-use gpui::{App, AppContext as _, Context, Entity, SharedString, Task, TaskExt, Window};
+use gpui::{
+    App, AppContext as _, BackgroundExecutor, Context, Entity, SharedString, Task, TaskExt, Window,
+};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, HttpRequestExt as _, Method, Request as HttpRequest,
     RequestBuilderExt,
@@ -16,6 +19,8 @@ use serde::Deserialize;
 use settings::SettingsStore;
 use ui::{ElevationIndex, Tooltip, prelude::*};
 use ui_input::InputField;
+
+use super::models_dev;
 
 pub trait ApiCompatibleProviderSettings: Clone + Default + PartialEq + 'static {
     fn api_url(&self) -> &str;
@@ -28,11 +33,54 @@ pub enum CompatibleProviderFlavor {
     Anthropic,
 }
 
-/// A model advertised by a compatible provider's model-list endpoint.
+/// A model advertised by a compatible provider's model-list endpoint, plus the
+/// metadata found for it in the response or the public models.dev catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchedModel {
     pub name: String,
     pub display_name: Option<String>,
+    pub metadata: FetchedModelMetadata,
+}
+
+/// Known limits and capabilities of a fetched model. Values are optional so an
+/// endpoint entry and a catalog entry can fill in each other's gaps without
+/// overriding what the user already configured.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchedModelMetadata {
+    pub display_name: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub reasoning: Option<bool>,
+    pub reasoning_efforts: Vec<String>,
+    pub supports_tools: Option<bool>,
+    pub supports_images: Option<bool>,
+}
+
+impl FetchedModelMetadata {
+    /// Copies the fields that are still unknown from `other`.
+    pub fn merge_missing(&mut self, other: Self) {
+        if self.display_name.is_none() {
+            self.display_name = other.display_name;
+        }
+        if self.context_window.is_none() {
+            self.context_window = other.context_window;
+        }
+        if self.max_output_tokens.is_none() {
+            self.max_output_tokens = other.max_output_tokens;
+        }
+        if self.reasoning.is_none() {
+            self.reasoning = other.reasoning;
+        }
+        if self.reasoning_efforts.is_empty() {
+            self.reasoning_efforts = other.reasoning_efforts;
+        }
+        if self.supports_tools.is_none() {
+            self.supports_tools = other.supports_tools;
+        }
+        if self.supports_images.is_none() {
+            self.supports_images = other.supports_images;
+        }
+    }
 }
 
 /// Upper bound for a model list request. The dialog disables its fetch button while
@@ -136,6 +184,44 @@ pub async fn fetch_models(
     parse_models(&body).with_context(|| format!("failed to parse the model list from {host}"))
 }
 
+/// Fetches the model list and fills in the limits and capabilities that the
+/// response or the public models.dev catalog knows about.
+///
+/// The catalog is best-effort: when it cannot be loaded, the endpoint's models
+/// are still returned.
+pub async fn fetch_models_with_metadata(
+    client: Arc<dyn HttpClient>,
+    fs: Arc<dyn Fs>,
+    executor: BackgroundExecutor,
+    flavor: CompatibleProviderFlavor,
+    api_url: &str,
+    api_key: Option<&str>,
+    custom_headers: &CustomHeaders,
+) -> Result<Vec<FetchedModel>> {
+    let models = fetch_models(client.clone(), flavor, api_url, api_key, custom_headers);
+    let catalog = models_dev::load_catalog(client, fs, executor);
+    let (models, catalog) = futures::join!(models, catalog);
+
+    let mut models = models?;
+    match catalog {
+        Ok(catalog) => {
+            for model in &mut models {
+                let Some(metadata) = catalog.resolve(api_url, &model.name) else {
+                    continue;
+                };
+                model.metadata.merge_missing(metadata);
+                if model.display_name.is_none() {
+                    model.display_name = model.metadata.display_name.clone();
+                }
+            }
+        }
+        Err(error) => {
+            log::debug!("Failed to load model metadata from models.dev: {error:#}");
+        }
+    }
+    Ok(models)
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ModelListResponse {
@@ -152,6 +238,123 @@ struct ModelListEntry {
     name: Option<String>,
     #[serde(default)]
     display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    context_length: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    context_window: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    max_context_length: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    max_model_len: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    max_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    max_completion_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    max_output_tokens: Option<u64>,
+    #[serde(default)]
+    reasoning: Option<serde_json::Value>,
+    #[serde(default)]
+    top_provider: Option<TopProvider>,
+    #[serde(default)]
+    architecture: Option<Architecture>,
+    #[serde(default)]
+    supported_parameters: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct TopProvider {
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    context_length: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    max_completion_tokens: Option<u64>,
+}
+
+/// Model-list endpoints disagree on whether token limits are JSON numbers or
+/// numeric strings, so accept both.
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(value)) => value.as_u64(),
+        Some(serde_json::Value::String(value)) => value.trim().parse().ok(),
+        _ => None,
+    })
+}
+
+#[derive(Deserialize)]
+struct Architecture {
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+}
+
+impl ModelListEntry {
+    fn metadata(&self) -> FetchedModelMetadata {
+        let context_window = self
+            .context_length
+            .or(self.context_window)
+            .or(self.max_context_length)
+            .or(self.max_model_len)
+            .or(self.max_input_tokens)
+            .or_else(|| {
+                self.top_provider
+                    .as_ref()
+                    .and_then(|provider| provider.context_length)
+            })
+            .filter(|tokens| *tokens > 0);
+        let mut max_output_tokens = self
+            .max_output_tokens
+            .or(self.max_completion_tokens)
+            .or_else(|| {
+                self.top_provider
+                    .as_ref()
+                    .and_then(|provider| provider.max_completion_tokens)
+            })
+            .filter(|tokens| *tokens > 0);
+        if let (Some(context_window), Some(output)) = (context_window, max_output_tokens) {
+            if output >= context_window {
+                max_output_tokens = None;
+            }
+        }
+
+        let supported_parameters = self.supported_parameters.as_deref().unwrap_or_default();
+        // An incomplete `supported_parameters` list must not disable tools, so
+        // this only reports a positive finding.
+        let supports_tools = supported_parameters
+            .iter()
+            .any(|parameter| matches!(parameter.as_str(), "tools" | "tool_choice"))
+            .then_some(true);
+        let reasoning = self
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.as_bool())
+            .or_else(|| {
+                (!supported_parameters.is_empty()).then(|| {
+                    supported_parameters.iter().any(|parameter| {
+                        matches!(parameter.as_str(), "reasoning" | "include_reasoning")
+                    })
+                })
+            });
+        let supports_images = self.architecture.as_ref().and_then(|architecture| {
+            architecture.input_modalities.as_ref().map(|modalities| {
+                modalities
+                    .iter()
+                    .any(|modality| modality.eq_ignore_ascii_case("image"))
+            })
+        });
+
+        FetchedModelMetadata {
+            display_name: None,
+            context_window,
+            max_output_tokens,
+            reasoning,
+            reasoning_efforts: Vec::new(),
+            supports_tools,
+            supports_images,
+        }
+    }
 }
 
 fn parse_models(body: &str) -> Result<Vec<FetchedModel>> {
@@ -165,6 +368,7 @@ fn parse_models(body: &str) -> Result<Vec<FetchedModel>> {
     Ok(entries
         .into_iter()
         .filter_map(|entry| {
+            let metadata = entry.metadata();
             let name = entry.id.or(entry.name)?.trim().to_string();
             if name.is_empty() || !seen.insert(name.clone()) {
                 return None;
@@ -173,7 +377,11 @@ fn parse_models(body: &str) -> Result<Vec<FetchedModel>> {
                 .display_name
                 .map(|display_name| display_name.trim().to_string())
                 .filter(|display_name| !display_name.is_empty() && display_name != &name);
-            Some(FetchedModel { name, display_name })
+            Some(FetchedModel {
+                name,
+                display_name,
+                metadata,
+            })
         })
         .collect())
 }
@@ -491,10 +699,12 @@ mod tests {
                 FetchedModel {
                     name: "gpt-4o".into(),
                     display_name: None,
+                    metadata: FetchedModelMetadata::default(),
                 },
                 FetchedModel {
                     name: "gpt-4o-mini".into(),
                     display_name: None,
+                    metadata: FetchedModelMetadata::default(),
                 },
             ]
         );
@@ -512,10 +722,12 @@ mod tests {
                 FetchedModel {
                     name: "claude-3".into(),
                     display_name: Some("Claude 3".into()),
+                    metadata: FetchedModelMetadata::default(),
                 },
                 FetchedModel {
                     name: "claude-4".into(),
                     display_name: None,
+                    metadata: FetchedModelMetadata::default(),
                 },
             ]
         );
@@ -529,7 +741,34 @@ mod tests {
             vec![FetchedModel {
                 name: "local-model".into(),
                 display_name: None,
+                metadata: FetchedModelMetadata::default(),
             }]
         );
+    }
+
+    #[test]
+    fn parses_model_metadata_from_rich_model_lists() {
+        let models = parse_models(
+            r#"{"data":[{"id":"openrouter/model","context_length":400000,"max_completion_tokens":128000,"top_provider":{"context_length":200000},"architecture":{"input_modalities":["text","image"]},"supported_parameters":["tools","reasoning"]}]}"#,
+        )
+        .expect("parse rich model list");
+
+        let metadata = &models[0].metadata;
+        assert_eq!(metadata.context_window, Some(400_000));
+        assert_eq!(metadata.max_output_tokens, Some(128_000));
+        assert_eq!(metadata.supports_tools, Some(true));
+        assert_eq!(metadata.supports_images, Some(true));
+        assert_eq!(metadata.reasoning, Some(true));
+    }
+
+    #[test]
+    fn drops_output_limits_that_meet_the_context_window() {
+        let models = parse_models(
+            r#"{"data":[{"id":"local-model","context_length":8192,"max_output_tokens":8192}]}"#,
+        )
+        .expect("parse model list");
+
+        assert_eq!(models[0].metadata.context_window, Some(8_192));
+        assert_eq!(models[0].metadata.max_output_tokens, None);
     }
 }

@@ -15,7 +15,7 @@ A skill is a folder containing a `SKILL.md` file with metadata and instructions.
 
 Zed includes a built-in `create-skill` skill — invoke it with `/create-skill` and the agent walks you through the process.
 
-You can also open the Skills Manager from the Agent Panel using {#kb agent::ManageSkills}, or by clicking `...` and selecting **Skills**. Outside the panel, use the {#action agent::OpenSkillCreator} action from the command palette, or click **Create Skill** on the **AI > Skills** settings page. The creator opens as a page in the settings window where you fill in the skill's name, description, body, and optionally toggle `disable-model-invocation`. The skill is saved to the scope of the settings file selected in the settings window — the **User** tab creates a global skill, while a **Project** tab creates a project-local skill — and the form shows exactly where the file will be written.
+You can also open the Skills configuration dialog from the Agent Panel using {#kb agent::ManageSkills}, or by clicking `...` and selecting **Skills**. There you can review installed skills and create one by filling in its name, description, body, and optionally toggling `disable-model-invocation`, and choosing whether it is saved globally or to a project. Outside the panel, use the {#action agent::OpenSkillCreator} action from the command palette, or click **Create Skill** on the **AI > Skills** settings page. The creator opens as a page in the settings window where you fill in the skill's name, description, body, and optionally toggle `disable-model-invocation`. The skill is saved to the scope of the settings file selected in the settings window — the **User** tab creates a global skill, while a **Project** tab creates a project-local skill — and the form shows exactly where the file will be written.
 
 Lastly, it's also possible to add a skill through importing it from an existing GitHub Markdown file. Open the command palette and look for the {#action agent::CreateSkillFromUrl} action. If your clipboard contains a supported GitHub `.md` URL, Zed pre-fills and fetches it automatically.
 
@@ -33,9 +33,9 @@ To install a skill, copy the skill's folder into `~/.agents/skills/` for global 
 
 ## Managing Skills {#managing-skills}
 
-Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows) and navigate to **AI > Skills**, or go directly to [agent.skills](zed://settings/agent.skills).
+From the Agent Panel, click `...` and select **Skills**, or use {#kb agent::ManageSkills}. You can also open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows) and navigate to **AI > Skills**, or go directly to [agent.skills](zed://settings/agent.skills).
 
-The **User** tab shows your global skills, and each **Project** tab shows the skills for that project.
+The Skills configuration dialog lists global skills, project-local skills, and built-in skills. The **User** tab in the settings page shows your global skills, and each **Project** tab shows the skills for that project.
 
 For each skill you can:
 
@@ -43,7 +43,7 @@ For each skill you can:
 - **Open** — opens the skill's `SKILL.md` file in the editor
 - **Delete** — removes the skill folder from disk
 
-In the skills page, you'll see a **Create Skill** button that opens the settings window, providing the ability to create a skill directly through the UI.
+In both the dialog and the settings page, a **Create Skill** button lets you create a skill directly through the UI.
 
 ## Sharing Skills {#sharing-skills}
 

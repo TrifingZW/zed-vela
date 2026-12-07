@@ -692,7 +692,7 @@ pub mod assistant {
             /// Opens the project AGENTS.md rules file.
             #[action(name = "OpenProjectAGENTS.mdRules")]
             OpenProjectAgentsMdRules,
-            /// Opens the skills manager in the settings window.
+            /// Opens the Skills configuration dialog.
             #[action(deprecated_aliases = ["agent::OpenRulesLibrary", "assistant::OpenRulesLibrary", "assistant::DeployPromptLibrary"])]
             ManageSkills,
         ]

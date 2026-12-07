@@ -37,6 +37,7 @@ use zed_actions::{
 
 use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
+use crate::agent_configuration::ConfigureSkillsDialog;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::branch_graph::{
     BRANCH_GRAPH_MAX_ZOOM, BRANCH_GRAPH_MIN_ZOOM, BRANCH_GRAPH_NODE_HEIGHT,
@@ -541,11 +542,12 @@ pub fn init(cx: &mut App) {
                         });
                     }
                 })
-                .register_action(|workspace, action: &ManageSkills, window, cx| {
-                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                        workspace.focus_panel::<AgentPanel>(window, cx);
-                        panel.update(cx, |panel, cx| panel.manage_skills(action, window, cx));
-                    }
+                .register_action(|workspace, _: &ManageSkills, window, cx| {
+                    let workspace_handle = cx.weak_entity();
+                    let project = workspace.project().clone();
+                    workspace.toggle_modal(window, cx, |window, cx| {
+                        ConfigureSkillsDialog::new(workspace_handle, project, window, cx)
+                    });
                 })
                 .register_action(|workspace, _: &OpenGlobalAgentsMdRules, window, cx| {
                     open_global_rules(workspace, window, cx);
@@ -3763,13 +3765,16 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.dispatch_action(
-            Box::new(zed_actions::OpenSettingsAt {
-                path: zed_actions::AGENT_SKILLS_SETTINGS_PATH.to_string(),
-                target: None,
-            }),
-            cx,
-        );
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let project = self.project.clone();
+        let workspace_handle = self.workspace.clone();
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                ConfigureSkillsDialog::new(workspace_handle, project, window, cx)
+            });
+        });
     }
 
     /// Refresh the native agent's view of available skills

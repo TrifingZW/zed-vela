@@ -872,6 +872,7 @@ mod tests {
             speed: Default::default(),
             compact_at_tokens: None,
             max_output_tokens,
+            max_output_tokens_overrides_model: false,
         };
 
         for (requested, maximum, expected) in [
@@ -921,6 +922,7 @@ mod tests {
             speed: Default::default(),
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let cases = vec![
@@ -998,6 +1000,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let (mistral_request, _) =

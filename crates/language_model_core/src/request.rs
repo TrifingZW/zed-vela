@@ -551,13 +551,35 @@ pub struct LanguageModelRequest {
     ///
     /// Providers must forward this limit (clamped to a known model maximum), or reject
     /// capped requests when unsupported. `None` preserves the provider's default.
+    ///
+    /// When [`Self::max_output_tokens_overrides_model`] is set, this value replaces the
+    /// model's declared maximum instead of being clamped to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+    /// Whether `max_output_tokens` is authoritative for this request.
+    ///
+    /// Per-model overrides set this so providers do not clamp the user's chosen
+    /// limit back to the provider's declared value. Requests without an override
+    /// keep the usual `min(request, model)` behavior.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub max_output_tokens_overrides_model: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl LanguageModelRequest {
-    /// Combines the request's output limit with the model's output limit.
+    /// Resolves the output limit used for a provider request.
+    ///
+    /// Per-model overrides are authoritative and replace `model_maximum`.
+    /// Other requests keep the existing behavior of taking the smaller of the
+    /// requested ceiling and the model's declared maximum.
     pub fn effective_max_output_tokens(&self, model_maximum: Option<u64>) -> Option<u64> {
+        if self.max_output_tokens_overrides_model {
+            return self.max_output_tokens.or(model_maximum);
+        }
+
         match (self.max_output_tokens, model_maximum) {
             (Some(request), Some(model)) => Some(request.min(model)),
             (request, model) => request.or(model),
@@ -667,10 +689,42 @@ mod tests {
     }
 
     #[test]
+    fn output_limit_override_is_authoritative() {
+        let request = LanguageModelRequest {
+            max_output_tokens: Some(128_000),
+            max_output_tokens_overrides_model: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            request.effective_max_output_tokens(Some(32_000)),
+            Some(128_000)
+        );
+    }
+
+    #[test]
+    fn output_limit_without_override_is_clamped() {
+        let request = LanguageModelRequest {
+            max_output_tokens: Some(128_000),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            request.effective_max_output_tokens(Some(32_000)),
+            Some(32_000)
+        );
+    }
+
+    #[test]
     fn request_output_limit_serialization() -> serde_json::Result<()> {
         let request = LanguageModelRequest::default();
         let mut serialized = serde_json::to_value(&request)?;
         assert!(serialized.get("max_output_tokens").is_none());
+        assert!(
+            serialized
+                .get("max_output_tokens_overrides_model")
+                .is_none()
+        );
         assert_eq!(
             serde_json::from_value::<LanguageModelRequest>(serialized.clone())?,
             request

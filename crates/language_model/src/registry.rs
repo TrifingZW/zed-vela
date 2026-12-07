@@ -1,7 +1,7 @@
 use crate::{
     AuthenticateError, LanguageModel, LanguageModelCompletionError, LanguageModelId,
-    LanguageModelProvider, LanguageModelProviderId, LanguageModelProviderState,
-    ZED_CLOUD_PROVIDER_ID, unavailable_error,
+    LanguageModelOverrides, LanguageModelProvider, LanguageModelProviderId,
+    LanguageModelProviderState, ModelOverrides, ZED_CLOUD_PROVIDER_ID, unavailable_error,
 };
 use collections::BTreeMap;
 use gpui::{App, Context, Entity, EventEmitter, Global, Task, prelude::*};
@@ -54,6 +54,7 @@ pub struct LanguageModelRegistry {
     providers: BTreeMap<LanguageModelProviderId, Arc<dyn LanguageModelProvider>>,
     authentication_tasks: BTreeMap<LanguageModelProviderId, Task<()>>,
     inline_alternatives: Vec<LanguageModel>,
+    model_overrides: ModelOverrides,
 }
 
 #[derive(Debug)]
@@ -106,6 +107,8 @@ pub enum Event {
     ProviderStateChanged(LanguageModelProviderId),
     AddedProvider(LanguageModelProviderId),
     RemovedProvider(LanguageModelProviderId),
+    /// Emitted when per-model common limits change.
+    ModelOverridesChanged,
 }
 
 impl EventEmitter<Event> for LanguageModelRegistry {}
@@ -225,11 +228,144 @@ impl LanguageModelRegistry {
         self.providers.values().any(|p| p.is_authenticated(cx))
     }
 
+    pub fn set_model_overrides(&mut self, overrides: ModelOverrides, cx: &mut Context<Self>) {
+        if self.model_overrides == overrides {
+            return;
+        }
+
+        self.model_overrides = overrides;
+        self.refresh_stored_models(cx);
+        self.refresh_fallback_model_after_overrides(cx);
+        cx.emit(Event::ModelOverridesChanged);
+        cx.notify();
+    }
+
+    fn resolve_stored_model(
+        &self,
+        model: Option<LanguageModel>,
+        cx: &App,
+    ) -> Option<LanguageModel> {
+        let model = model?;
+        let Some(provider) = self.provider(&model.provider_id) else {
+            return Some(model);
+        };
+        self.models_for_provider(provider.as_ref(), cx)
+            .into_iter()
+            .find(|candidate| candidate.is_same_as(&model))
+            .or(Some(model))
+    }
+
+    fn refresh_stored_models(&mut self, cx: &mut Context<Self>) {
+        let model = self.default_model.take();
+        self.default_model = self.resolve_stored_model(model, cx);
+        let model = self.available_fallback_model.take();
+        self.available_fallback_model = self.resolve_stored_model(model, cx);
+        let model = self.inline_assistant_model.take();
+        self.inline_assistant_model = self.resolve_stored_model(model, cx);
+        let model = self.commit_message_model.take();
+        self.commit_message_model = self.resolve_stored_model(model, cx);
+        let model = self.thread_summary_model.take();
+        self.thread_summary_model = self.resolve_stored_model(model, cx);
+        let model = self.compaction_model.take();
+        self.compaction_model = self.resolve_stored_model(model, cx);
+
+        let inline_alternatives = std::mem::take(&mut self.inline_alternatives);
+        self.inline_alternatives = inline_alternatives
+            .into_iter()
+            .filter_map(|model| self.resolve_stored_model(Some(model), cx))
+            .collect();
+    }
+
+    pub fn model_overrides(&self) -> &ModelOverrides {
+        &self.model_overrides
+    }
+
+    pub fn model_override_for(
+        &self,
+        provider_id: &LanguageModelProviderId,
+        model_id: &LanguageModelId,
+    ) -> Option<LanguageModelOverrides> {
+        self.model_overrides
+            .get(&(provider_id.clone(), model_id.clone()))
+            .copied()
+    }
+
+    /// Replaces the common limits on `model` with any configured overrides.
+    pub fn apply_model_overrides(&self, model: LanguageModel) -> LanguageModel {
+        let mut model = model;
+        if let Some(overrides) = self.model_override_for(&model.provider_id, &model.id) {
+            model.apply_overrides(overrides);
+        }
+        model
+    }
+
+    /// Models offered by `provider`, with per-model overrides applied.
+    ///
+    /// Prefer this over calling [`LanguageModelProvider::provided_models`]
+    /// directly, so overrides cannot be bypassed.
+    pub fn models_for_provider(
+        &self,
+        provider: &dyn LanguageModelProvider,
+        cx: &App,
+    ) -> Vec<LanguageModel> {
+        provider
+            .provided_models(cx)
+            .into_iter()
+            .map(|model| self.apply_model_overrides(model))
+            .collect()
+    }
+
+    pub fn recommended_models_for_provider(
+        &self,
+        provider: &dyn LanguageModelProvider,
+        cx: &App,
+    ) -> Vec<LanguageModel> {
+        provider
+            .recommended_models(cx)
+            .into_iter()
+            .map(|model| self.apply_model_overrides(model))
+            .collect()
+    }
+
+    pub fn default_model_for_provider(
+        &self,
+        provider: &dyn LanguageModelProvider,
+        cx: &App,
+    ) -> Option<LanguageModel> {
+        provider
+            .default_model(cx)
+            .map(|model| self.apply_model_overrides(model))
+    }
+
+    pub fn default_fast_model_for_provider(
+        &self,
+        provider: &dyn LanguageModelProvider,
+        cx: &App,
+    ) -> Option<LanguageModel> {
+        provider
+            .default_fast_model(cx)
+            .map(|model| self.apply_model_overrides(model))
+    }
+
+    /// The provider's own models, before per-model overrides are applied.
+    ///
+    /// Settings UI uses this to show the inherited values behind each override.
+    pub fn provided_models_without_overrides(
+        &self,
+        provider_id: &LanguageModelProviderId,
+        cx: &App,
+    ) -> Vec<LanguageModel> {
+        self.provider(provider_id)
+            .map(|provider| provider.provided_models(cx))
+            .unwrap_or_default()
+    }
+
     pub fn available_models<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = LanguageModel> + 'a {
         self.providers
             .values()
             .filter(|provider| provider.is_authenticated(cx))
             .flat_map(|provider| provider.provided_models(cx))
+            .map(|model| self.apply_model_overrides(model))
     }
 
     pub fn provider(&self, id: &LanguageModelProviderId) -> Option<Arc<dyn LanguageModelProvider>> {
@@ -309,8 +445,8 @@ impl LanguageModelRegistry {
         selected_model: &SelectedModel,
         cx: &mut Context<Self>,
     ) -> Option<LanguageModel> {
-        self.provider(&selected_model.provider)?
-            .provided_models(cx)
+        let provider = self.provider(&selected_model.provider)?;
+        self.models_for_provider(provider.as_ref(), cx)
             .into_iter()
             .find(|model| model.id == selected_model.model)
     }
@@ -325,8 +461,16 @@ impl LanguageModelRegistry {
     }
 
     pub fn refresh_fallback_model(&mut self, cx: &mut Context<Self>) {
-        // If the fallback model was already set or we don't want to use it, do nothing
-        if !self.should_use_fallback || self.available_fallback_model.is_some() {
+        self.refresh_fallback_model_inner(false, cx);
+    }
+
+    fn refresh_fallback_model_after_overrides(&mut self, cx: &mut Context<Self>) {
+        self.refresh_fallback_model_inner(true, cx);
+    }
+
+    fn refresh_fallback_model_inner(&mut self, force: bool, cx: &mut Context<Self>) {
+        // If the fallback model was already set or we don't want to use it, do nothing.
+        if !self.should_use_fallback || (!force && self.available_fallback_model.is_some()) {
             return;
         }
 
@@ -335,10 +479,17 @@ impl LanguageModelRegistry {
             .iter()
             .filter(|provider| provider.is_authenticated(cx))
             .find_map(|provider| {
-                provider
-                    .default_model(cx)
-                    .or_else(|| provider.recommended_models(cx).first().cloned())
+                self.default_model_for_provider(provider.as_ref(), cx)
+                    .or_else(|| {
+                        self.recommended_models_for_provider(provider.as_ref(), cx)
+                            .into_iter()
+                            .next()
+                    })
             });
+
+        if fallback_model.is_none() && self.available_fallback_model.is_some() {
+            return;
+        }
 
         self.set_fallback_model(fallback_model, cx);
     }
@@ -408,13 +559,16 @@ impl LanguageModelRegistry {
             return None;
         }
 
-        self.default_model.clone().or_else(|| {
-            if self.should_use_fallback {
-                self.available_fallback_model.clone()
-            } else {
-                None
-            }
-        })
+        self.default_model
+            .clone()
+            .or_else(|| {
+                if self.should_use_fallback {
+                    self.available_fallback_model.clone()
+                } else {
+                    None
+                }
+            })
+            .map(|model| self.apply_model_overrides(model))
     }
 
     pub fn authenticated_default_model(&self, cx: &App) -> Option<LanguageModel> {
@@ -426,8 +580,8 @@ impl LanguageModelRegistry {
 
     pub fn default_fast_model(&self, cx: &App) -> Option<LanguageModel> {
         let default_model = self.default_model()?;
-        self.provider(&default_model.provider_id)?
-            .default_fast_model(cx)
+        let provider = self.provider(&default_model.provider_id)?;
+        self.default_fast_model_for_provider(provider.as_ref(), cx)
     }
 
     pub fn inline_assistant_model(&self) -> Option<LanguageModel> {
@@ -439,6 +593,7 @@ impl LanguageModelRegistry {
         self.inline_assistant_model
             .clone()
             .or_else(|| self.default_model())
+            .map(|model| self.apply_model_overrides(model))
     }
 
     pub fn commit_message_model(&self, cx: &App) -> Option<LanguageModel> {
@@ -451,6 +606,7 @@ impl LanguageModelRegistry {
             .clone()
             .or_else(|| self.default_fast_model(cx))
             .or_else(|| self.default_model())
+            .map(|model| self.apply_model_overrides(model))
     }
 
     pub fn thread_summary_model(&self, cx: &App) -> Option<LanguageModel> {
@@ -463,6 +619,7 @@ impl LanguageModelRegistry {
             .clone()
             .or_else(|| self.default_fast_model(cx))
             .or_else(|| self.default_model())
+            .map(|model| self.apply_model_overrides(model))
     }
 
     /// Returns the configured compaction model without falling back through
@@ -474,7 +631,9 @@ impl LanguageModelRegistry {
             return None;
         }
 
-        self.compaction_model.clone()
+        self.compaction_model
+            .clone()
+            .map(|model| self.apply_model_overrides(model))
     }
 
     /// The models to use for inline assists. Returns the union of the active
@@ -565,7 +724,9 @@ impl LanguageModelRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake_provider::FakeLanguageModelProvider;
+    use crate::{
+        LanguageModelId, LanguageModelOverrides, fake_provider::FakeLanguageModelProvider,
+    };
 
     #[test]
     fn selected_model_allows_slashes_in_model_id() {
@@ -608,6 +769,44 @@ mod tests {
 
         let providers = registry.read(cx).providers();
         assert!(providers.is_empty());
+    }
+
+    #[gpui::test]
+    fn test_model_overrides_apply_to_registry_models(cx: &mut App) {
+        let registry = cx.new(|_| LanguageModelRegistry::default());
+        let provider = Arc::new(FakeLanguageModelProvider::default());
+        let model = provider.model("overridden");
+        let key = (model.provider_id.clone(), model.id.clone());
+
+        registry.update(cx, |registry, cx| {
+            registry.register_provider(provider.clone(), cx);
+            registry.set_default_model(Some(model.clone()), cx);
+            registry.set_model_overrides(
+                BTreeMap::from([(
+                    key,
+                    LanguageModelOverrides {
+                        max_token_count: Some(100_000),
+                        max_input_tokens: Some(90_000),
+                        max_output_tokens: Some(32_000),
+                    },
+                )]),
+                cx,
+            );
+        });
+
+        let registry = registry.read(cx);
+        let models = registry.models_for_provider(provider.as_ref(), cx);
+        let model = models
+            .iter()
+            .find(|model| model.id == LanguageModelId::from("overridden".to_string()))
+            .expect("overridden model");
+        assert_eq!(model.max_token_count, 100_000);
+        assert_eq!(model.max_input_tokens, 90_000);
+        assert_eq!(model.max_output_tokens, Some(32_000));
+
+        let default = registry.default_model().expect("default model");
+        assert_eq!(default.max_token_count, 100_000);
+        assert_eq!(default.max_output_tokens, Some(32_000));
     }
 
     #[gpui::test]

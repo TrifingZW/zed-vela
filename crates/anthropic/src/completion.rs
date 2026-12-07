@@ -325,8 +325,8 @@ pub fn into_anthropic(
         mode
     };
     let max_output_tokens = request
-        .max_output_tokens
-        .map_or(max_output_tokens, |limit| limit.min(max_output_tokens));
+        .effective_max_output_tokens(Some(max_output_tokens))
+        .unwrap_or(max_output_tokens);
     let mut new_messages: Vec<Message> = Vec::new();
     let mut pending_system_updates: Vec<Message> = Vec::new();
     let mut system_message = String::new();
@@ -1167,6 +1167,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: Some(1024),
+            max_output_tokens_overrides_model: false,
         };
 
         let anthropic_request = into_anthropic(
@@ -1501,6 +1502,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: Some(8192),
+            max_output_tokens_overrides_model: false,
         };
 
         let anthropic_request = into_anthropic(
@@ -1548,6 +1550,30 @@ mod tests {
     }
 
     #[test]
+    fn request_output_override_replaces_model_limit() {
+        let request = LanguageModelRequest {
+            max_output_tokens: Some(64_000),
+            max_output_tokens_overrides_model: true,
+            ..Default::default()
+        };
+
+        let anthropic_request = into_anthropic(
+            request,
+            "claude-opus-4-8".to_string(),
+            1.0,
+            32_000,
+            AnthropicModelMode::Default,
+            None,
+            false,
+            AnthropicPromptCacheMode::Automatic,
+            &ANTHROPIC_PROVIDER_ID,
+        )
+        .expect("anthropic request");
+
+        assert_eq!(anthropic_request.max_tokens, 64_000);
+    }
+
+    #[test]
     fn test_xhigh_effort_is_serialized_for_adaptive_thinking() {
         let request = LanguageModelRequest {
             messages: vec![LanguageModelRequestMessage {
@@ -1569,6 +1595,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let anthropic_request = into_anthropic(
@@ -1911,6 +1938,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let anthropic_request = into_anthropic(
@@ -1977,6 +2005,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let anthropic_request = into_anthropic(
@@ -2025,6 +2054,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
         request.messages.push(LanguageModelRequestMessage {
             role: Role::Assistant,

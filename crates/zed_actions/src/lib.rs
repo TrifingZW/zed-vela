@@ -596,6 +596,9 @@ pub mod agent {
             /// Opens the Zed Vela model configuration dialog, which manages the LLM
             /// providers used by the agent without leaving the agent panel.
             ConfigureModels,
+            /// Opens the Zed Vela model overrides dialog, which edits the common
+            /// token limits used by the agent for individual models.
+            ConfigureModelOverrides,
             /// Resets the agent onboarding state.
             ResetOnboarding,
             /// Starts a chat conversation with the agent.

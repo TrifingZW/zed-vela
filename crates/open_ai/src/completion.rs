@@ -299,6 +299,7 @@ pub fn into_open_ai_response(
         speed,
         compact_at_tokens,
         max_output_tokens: _,
+        max_output_tokens_overrides_model: _,
     } = request;
 
     let service_tier = service_tier_for(speed);

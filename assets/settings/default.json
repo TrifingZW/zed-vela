@@ -2795,6 +2795,9 @@
       "api_url": "https://api.x.ai/v1",
     },
     "zed.dev": {},
+    // Per-model overrides for the common Agent token limits. Empty fields
+    // inherit the provider's model configuration.
+    "model_overrides": {},
   },
   "session": {
     // Whether or not to restore unsaved buffers on restart.

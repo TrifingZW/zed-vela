@@ -1,5 +1,5 @@
 use crate::merge_from::MergeFrom;
-use collections::HashMap;
+use collections::{BTreeMap, HashMap};
 use language_model_core::ReasoningEffort;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,21 @@ pub struct AllLanguageModelSettingsContent {
     pub x_ai: Option<XAiSettingsContent>,
     #[serde(rename = "zed.dev")]
     pub zed_dot_dev: Option<ZedDotDevSettingsContent>,
+    /// Per-model overrides for the common Agent model contract, keyed by
+    /// provider id and model id.
+    pub model_overrides:
+        Option<BTreeMap<Arc<str>, BTreeMap<Arc<str>, LanguageModelOverrideContent>>>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema, MergeFrom)]
+pub struct LanguageModelOverrideContent {
+    /// Overrides the model's total context window.
+    pub max_token_count: Option<u64>,
+    /// Overrides the model's input token ceiling.
+    pub max_input_tokens: Option<u64>,
+    /// Overrides the output tokens reserved from the context window.
+    pub max_output_tokens: Option<u64>,
 }
 
 #[with_fallible_options]
@@ -682,6 +697,27 @@ mod tests {
         }
 
         assert!(serde_json::from_value::<DataCollection>(json!("invalid")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn model_overrides_parse_by_provider_and_model() -> anyhow::Result<()> {
+        let content: AllLanguageModelSettingsContent = serde_json::from_value(json!({
+            "model_overrides": {
+                "zed.dev": {
+                    "claude-opus-4-6": {
+                        "max_output_tokens": 32000
+                    }
+                }
+            }
+        }))?;
+
+        let overrides = content.model_overrides.expect("model overrides");
+        let model = overrides
+            .get("zed.dev")
+            .and_then(|models| models.get("claude-opus-4-6"))
+            .expect("model override");
+        assert_eq!(model.max_output_tokens, Some(32_000));
         Ok(())
     }
 }

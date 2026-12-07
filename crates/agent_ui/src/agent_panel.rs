@@ -6243,6 +6243,10 @@ impl AgentPanel {
                                 .action(
                                     "Configure Models",
                                     Box::new(zed_actions::agent::ConfigureModels),
+                                )
+                                .action(
+                                    "Model Overrides",
+                                    Box::new(zed_actions::agent::ConfigureModelOverrides),
                                 );
                         }
 

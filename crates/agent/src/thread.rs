@@ -2601,24 +2601,41 @@ impl Thread {
     /// state changes, so names and capabilities that update after a model is
     /// created (e.g. a local model finishing loading) reach the thread.
     pub fn refresh_model(&mut self, provider_id: &LanguageModelProviderId, cx: &mut Context<Self>) {
-        let Some(current) = self.model() else {
+        let Some(current) = self.model().cloned() else {
             return;
         };
         if &current.provider_id != provider_id {
             return;
         }
-        let Some(model) = LanguageModelRegistry::read_global(cx)
-            .provider(provider_id)
-            .into_iter()
-            .flat_map(|provider| provider.provided_models(cx))
-            .find(|model| model.id == current.id)
-        else {
+        let Some(model) = Self::resolve_current_model(&current, cx) else {
             return;
         };
-        if model == *current {
-            return;
+        if model != current {
+            self.set_model(model, cx);
         }
-        self.set_model(model, cx);
+    }
+
+    /// Re-resolves this thread's current model so per-model overrides reach
+    /// threads that were created before the overrides changed.
+    pub fn refresh_current_model(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.model().cloned() else {
+            return;
+        };
+        let Some(model) = Self::resolve_current_model(&current, cx) else {
+            return;
+        };
+        if model != current {
+            self.set_model(model, cx);
+        }
+    }
+
+    fn resolve_current_model(current: &LanguageModel, cx: &App) -> Option<LanguageModel> {
+        let registry = LanguageModelRegistry::read_global(cx);
+        let provider = registry.provider(&current.provider_id)?;
+        registry
+            .models_for_provider(provider.as_ref(), cx)
+            .into_iter()
+            .find(|model| model.id == current.id)
     }
 
     pub fn summarization_model(&self) -> Option<&LanguageModel> {
@@ -4914,10 +4931,15 @@ impl Thread {
             log::error!("No summarization model available");
             return Task::ready(None).shared();
         };
+        let output_override = LanguageModelRegistry::read_global(cx)
+            .model_override_for(&model.provider_id, &model.id)
+            .and_then(|overrides| overrides.max_output_tokens);
         let mut request = LanguageModelRequest {
             thread_id: Some(self.id.to_string()),
             intent: Some(CompletionIntent::ThreadContextSummarization),
             temperature: AgentSettings::temperature_for_model(&model, cx),
+            max_output_tokens: output_override,
+            max_output_tokens_overrides_model: output_override.is_some(),
             ..Default::default()
         };
 
@@ -5127,6 +5149,9 @@ impl Thread {
         let model = self
             .model()
             .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
+        let output_override = LanguageModelRegistry::read_global(cx)
+            .model_override_for(&model.provider_id, &model.id)
+            .and_then(|overrides| overrides.max_output_tokens);
         let tools = if let Some(turn) = self.running_turn.as_ref() {
             build_request_tools(&turn.tools, cx)
         } else {
@@ -5164,7 +5189,8 @@ impl Thread {
             thinking_effort: self.thinking_effort.clone(),
             speed: self.speed().filter(|speed| model.supports_speed(*speed)),
             compact_at_tokens: None,
-            max_output_tokens: None,
+            max_output_tokens: output_override,
+            max_output_tokens_overrides_model: output_override.is_some(),
         };
 
         log::debug!("Completion request built successfully");
@@ -5561,6 +5587,10 @@ impl Thread {
             (false, None)
         };
 
+        let output_override = LanguageModelRegistry::read_global(cx)
+            .model_override_for(&model.provider_id, &model.id)
+            .and_then(|overrides| overrides.max_output_tokens);
+
         let mut request = LanguageModelRequest {
             thread_id: Some(self.id.to_string()),
             prompt_cache_key: None,
@@ -5579,7 +5609,8 @@ impl Thread {
                 None
             },
             compact_at_tokens: None,
-            max_output_tokens: None,
+            max_output_tokens: output_override,
+            max_output_tokens_overrides_model: output_override.is_some(),
         };
 
         request.messages.push(LanguageModelRequestMessage {
@@ -7960,9 +7991,12 @@ mod tests {
     use super::*;
     use crate::tests::test_tools::EchoTool;
     use agent_client_protocol::schema::MaybeUndefined;
+    use collections::BTreeMap;
     use gpui::TestAppContext;
     use language_model::fake_provider::FakeLanguageModelProvider;
-    use language_model::{LanguageModelProviderName, LanguageModelToolUseId};
+    use language_model::{
+        LanguageModelOverrides, LanguageModelProviderName, LanguageModelToolUseId,
+    };
     use serde_json::json;
     use settings::LanguageModelProviderSetting;
     use std::sync::Arc;
@@ -8282,6 +8316,50 @@ mod tests {
                 cx,
             )
         })
+    }
+
+    #[gpui::test]
+    async fn model_overrides_drive_thread_budget_and_request_cap(cx: &mut TestAppContext) {
+        let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
+        let model = fake.update_model("overridden", |model| {
+            model.max_token_count = 200_000;
+            model.max_input_tokens = 200_000;
+            model.max_output_tokens = Some(64_000);
+        });
+
+        cx.update(|cx| {
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.set_model_overrides(
+                    BTreeMap::from([(
+                        (model.provider_id.clone(), model.id.clone()),
+                        LanguageModelOverrides {
+                            max_token_count: Some(100_000),
+                            max_input_tokens: Some(90_000),
+                            max_output_tokens: Some(32_000),
+                        },
+                    )]),
+                    cx,
+                );
+            });
+        });
+
+        let applied = cx.update(|cx| {
+            LanguageModelRegistry::read_global(cx)
+                .models_for_provider(fake.as_ref(), cx)
+                .into_iter()
+                .find(|candidate| candidate.id == model.id)
+                .expect("overridden model")
+        });
+        thread.update(cx, |thread, cx| thread.set_model(applied, cx));
+
+        thread.update(cx, |thread, cx| {
+            assert_eq!(thread.input_token_capacity(), Some(68_000));
+            let request = thread
+                .build_completion_request(CompletionIntent::UserPrompt, cx)
+                .expect("completion request");
+            assert_eq!(request.max_output_tokens, Some(32_000));
+            assert!(request.max_output_tokens_overrides_model);
+        });
     }
 
     fn set_auto_compact_settings(cx: &mut App, auto_compact: agent_settings::AutoCompactSettings) {

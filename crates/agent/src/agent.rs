@@ -440,8 +440,9 @@ impl LanguageModels {
     }
 
     fn refresh_list(&mut self, cx: &App) {
-        let providers = LanguageModelRegistry::global(cx)
-            .read(cx)
+        let registry = LanguageModelRegistry::global(cx);
+        let registry = registry.read(cx);
+        let providers = registry
             .providers()
             .into_iter()
             .filter(|provider| provider.is_authenticated(cx))
@@ -452,7 +453,7 @@ impl LanguageModels {
 
         let mut recommended = Vec::new();
         for provider in &providers {
-            for model in provider.recommended_models(cx) {
+            for model in registry.recommended_models_for_provider(provider.as_ref(), cx) {
                 recommended_models.insert((model.provider_id(), model.id()));
                 recommended.push(Self::map_language_model_to_info(&model, provider));
             }
@@ -467,7 +468,7 @@ impl LanguageModels {
         let mut models = HashMap::default();
         for provider in providers {
             let mut provider_models = Vec::new();
-            for model in provider.provided_models(cx) {
+            for model in registry.models_for_provider(provider.as_ref(), cx) {
                 let model_info = Self::map_language_model_to_info(&model, &provider);
                 let model_id = model_info.id.clone();
                 provider_models.push(model_info);
@@ -1610,6 +1611,7 @@ impl NativeAgent {
     ) {
         self.models.refresh_list(cx);
 
+        let overrides_changed = matches!(event, language_model::Event::ModelOverridesChanged);
         let registry = LanguageModelRegistry::read_global(cx);
         let default_model = registry.default_model();
         let summarization_model = registry.thread_summary_model(cx);
@@ -1620,11 +1622,15 @@ impl NativeAgent {
                 if let language_model::Event::ProviderStateChanged(provider_id) = event {
                     thread.refresh_model(provider_id, cx);
                 }
+                if overrides_changed {
+                    thread.refresh_current_model(cx);
+                }
 
                 if let Some(model) = summarization_model.clone() {
-                    if thread.summarization_model().is_none()
+                    let should_update = thread.summarization_model().is_none()
                         || matches!(event, language_model::Event::ThreadSummaryModelChanged)
-                    {
+                        || (overrides_changed && thread.summarization_model() != Some(&model));
+                    if should_update {
                         thread.set_summarization_model(Some(model), cx);
                     }
                 }
@@ -3311,15 +3317,13 @@ fn model_id_to_selection(model_id: &AgentModelId, cx: &App) -> LanguageModelSele
 
     let provider_id = LanguageModelProviderId(provider.to_string().into());
     let model_id = LanguageModelId(model.to_string().into());
-    let resolved = LanguageModelRegistry::global(cx)
-        .read(cx)
-        .provider(&provider_id)
-        .and_then(|provider| {
-            provider
-                .provided_models(cx)
-                .into_iter()
-                .find(|model| model.id() == model_id)
-        });
+    let registry = LanguageModelRegistry::read_global(cx);
+    let resolved = registry.provider(&provider_id).and_then(|provider| {
+        registry
+            .models_for_provider(provider.as_ref(), cx)
+            .into_iter()
+            .find(|model| model.id() == model_id)
+    });
 
     let Some(resolved) = resolved else {
         return LanguageModelSelection {
@@ -3354,7 +3358,7 @@ pub fn available_native_agent(cx: &App) -> AvailableAgent {
             continue;
         }
         let provider_id = provider.id();
-        for model in provider.provided_models(cx) {
+        for model in registry.models_for_provider(provider.as_ref(), cx) {
             let id = format!("{}/{}", provider_id.0, model.id().0);
             let is_default = default.as_ref().is_some_and(|default| {
                 default.provider_id == provider_id && default.id == model.id

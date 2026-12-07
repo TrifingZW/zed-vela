@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
-use collections::HashMap;
-use settings::RegisterSetting;
+use collections::{BTreeMap, HashMap};
+use language_model::{
+    LanguageModelId, LanguageModelOverrides, LanguageModelProviderId, ModelOverrides,
+};
+use settings::{LanguageModelOverrideContent, RegisterSetting};
 
 use crate::provider::{
     anthropic, anthropic::AnthropicSettings, anthropic_compatible::AnthropicCompatibleSettings,
@@ -31,6 +34,34 @@ pub struct AllLanguageModelSettings {
     pub vercel_ai_gateway: VercelAiGatewaySettings,
     pub x_ai: XAiSettings,
     pub zed_dot_dev: ZedDotDevSettings,
+    pub model_overrides: ModelOverrides,
+}
+
+fn model_overrides_from_settings(
+    raw: Option<BTreeMap<Arc<str>, BTreeMap<Arc<str>, LanguageModelOverrideContent>>>,
+) -> ModelOverrides {
+    raw.unwrap_or_default()
+        .into_iter()
+        .flat_map(|(provider_id, models)| {
+            let provider_id = LanguageModelProviderId::from(provider_id.to_string());
+            models.into_iter().filter_map(move |(model_id, content)| {
+                let overrides = LanguageModelOverrides {
+                    max_token_count: content.max_token_count.filter(|value| *value > 0),
+                    max_input_tokens: content.max_input_tokens.filter(|value| *value > 0),
+                    max_output_tokens: content.max_output_tokens.filter(|value| *value > 0),
+                };
+                (!overrides.is_empty()).then(|| {
+                    (
+                        (
+                            provider_id.clone(),
+                            LanguageModelId::from(model_id.to_string()),
+                        ),
+                        overrides,
+                    )
+                })
+            })
+        })
+        .collect()
 }
 
 fn custom_headers_from(
@@ -208,6 +239,48 @@ impl settings::Settings for AllLanguageModelSettings {
             zed_dot_dev: ZedDotDevSettings {
                 available_models: zed_dot_dev.available_models.unwrap_or_default(),
             },
+            model_overrides: model_overrides_from_settings(language_models.model_overrides),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_overrides_drop_zero_and_empty_entries() {
+        let mut models = BTreeMap::new();
+        models.insert(
+            Arc::from("kept"),
+            LanguageModelOverrideContent {
+                max_token_count: Some(100_000),
+                max_input_tokens: Some(0),
+                max_output_tokens: Some(32_000),
+            },
+        );
+        models.insert(
+            Arc::from("empty"),
+            LanguageModelOverrideContent {
+                max_token_count: Some(0),
+                max_input_tokens: None,
+                max_output_tokens: None,
+            },
+        );
+
+        let mut raw = BTreeMap::new();
+        raw.insert(Arc::from("provider"), models);
+
+        let overrides = model_overrides_from_settings(Some(raw));
+        let entry = overrides
+            .get(&(
+                LanguageModelProviderId::from("provider".to_string()),
+                LanguageModelId::from("kept".to_string()),
+            ))
+            .expect("kept override");
+        assert_eq!(entry.max_token_count, Some(100_000));
+        assert_eq!(entry.max_input_tokens, None);
+        assert_eq!(entry.max_output_tokens, Some(32_000));
+        assert_eq!(overrides.len(), 1);
     }
 }

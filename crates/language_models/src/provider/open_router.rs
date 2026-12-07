@@ -875,6 +875,7 @@ mod tests {
             intent: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let result = into_open_router(request, &model, None).unwrap();
@@ -1019,6 +1020,7 @@ mod tests {
             intent: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let result = into_open_router(request, &model, None).unwrap();
@@ -1087,6 +1089,7 @@ mod tests {
             intent: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let result = into_open_router(request, &model, None).unwrap();

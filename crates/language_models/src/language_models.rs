@@ -35,7 +35,11 @@ pub fn init(user_store: Entity<UserStore>, client: Arc<Client>, cx: &mut App) {
     language_model::set_credentials_read_gate::<SettingsStore>(ai_disabled, cx);
     let credentials_provider = client.credentials_provider();
     let registry = LanguageModelRegistry::global(cx);
+    let mut model_overrides = AllLanguageModelSettings::get_global(cx)
+        .model_overrides
+        .clone();
     registry.update(cx, |registry, cx| {
+        registry.set_model_overrides(model_overrides.clone(), cx);
         register_language_model_providers(
             registry,
             user_store,
@@ -57,6 +61,19 @@ pub fn init(user_store: Entity<UserStore>, client: Arc<Client>, cx: &mut App) {
             cx,
         );
     });
+
+    cx.observe_global::<SettingsStore>(move |cx| {
+        let next = AllLanguageModelSettings::get_global(cx)
+            .model_overrides
+            .clone();
+        if next != model_overrides {
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.set_model_overrides(next.clone(), cx);
+            });
+            model_overrides = next;
+        }
+    })
+    .detach();
 
     let registry = registry.downgrade();
     cx.observe_global::<SettingsStore>(move |cx| {

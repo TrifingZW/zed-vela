@@ -244,9 +244,9 @@ impl ManageProfilesModal {
                                 let provider_id = language_model::LanguageModelProviderId(
                                     gpui::SharedString::from(selection.provider.0.clone()),
                                 );
+                                let provider = registry.provider(&provider_id)?;
                                 registry
-                                    .provider(&provider_id)?
-                                    .provided_models(cx)
+                                    .models_for_provider(provider.as_ref(), cx)
                                     .into_iter()
                                     .find(|m| m.id().0 == selection.model.as_str())
                             })

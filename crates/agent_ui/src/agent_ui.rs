@@ -71,7 +71,9 @@ use util::{
 };
 use workspace::Workspace;
 
-use crate::agent_configuration::{ConfigureModelsDialog, ManageProfilesModal};
+use crate::agent_configuration::{
+    ConfigureModelOverridesDialog, ConfigureModelsDialog, ManageProfilesModal,
+};
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
     AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
@@ -764,6 +766,8 @@ pub fn init(
     .detach();
     cx.observe_new(ManageProfilesModal::register).detach();
     cx.observe_new(ConfigureModelsDialog::register).detach();
+    cx.observe_new(ConfigureModelOverridesDialog::register)
+        .detach();
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(
             |workspace: &mut Workspace,
@@ -997,7 +1001,8 @@ fn init_language_model_settings(cx: &mut App) {
         |registry, event: &language_model::Event, cx| match event {
             language_model::Event::ProviderStateChanged(_)
             | language_model::Event::AddedProvider(_)
-            | language_model::Event::RemovedProvider(_) => {
+            | language_model::Event::RemovedProvider(_)
+            | language_model::Event::ModelOverridesChanged => {
                 registry.update(cx, |registry, cx| registry.refresh_fallback_model(cx));
                 update_active_language_model_from_settings(cx);
             }

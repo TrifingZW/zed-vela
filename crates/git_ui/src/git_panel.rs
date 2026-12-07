@@ -4995,6 +4995,7 @@ impl GitPanel {
                     speed: None,
                     compact_at_tokens: None,
                     max_output_tokens: None,
+                    max_output_tokens_overrides_model: false,
                 };
 
                 let stream = provider.stream_completion_text(&model, request, cx);

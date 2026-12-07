@@ -1060,6 +1060,7 @@ fn into_copilot_responses(
         speed: _,
         compact_at_tokens: _,
         max_output_tokens: _,
+        max_output_tokens_overrides_model: _,
     } = request;
 
     let mut input_items: Vec<responses::ResponseInputItem> = Vec::new();

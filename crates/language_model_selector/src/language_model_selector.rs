@@ -79,8 +79,8 @@ fn all_models(cx: &App) -> GroupedModels {
     let recommended = providers
         .iter()
         .flat_map(|provider| {
-            provider
-                .recommended_models(cx)
+            lm_registry
+                .recommended_models_for_provider(provider.as_ref(), cx)
                 .into_iter()
                 .map(|model| ModelInfo::new(&**provider, model, &favorites_index))
         })
@@ -89,8 +89,8 @@ fn all_models(cx: &App) -> GroupedModels {
     let all = providers
         .iter()
         .flat_map(|provider| {
-            provider
-                .provided_models(cx)
+            lm_registry
+                .models_for_provider(provider.as_ref(), cx)
                 .into_iter()
                 .map(|model| ModelInfo::new(&**provider, model, &favorites_index))
         })

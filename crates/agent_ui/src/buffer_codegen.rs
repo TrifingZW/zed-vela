@@ -563,6 +563,7 @@ impl CodegenAlternative {
                 speed: None,
                 compact_at_tokens: None,
                 max_output_tokens: None,
+                max_output_tokens_overrides_model: false,
             }
         }))
     }
@@ -647,6 +648,7 @@ impl CodegenAlternative {
                 speed: None,
                 compact_at_tokens: None,
                 max_output_tokens: None,
+                max_output_tokens_overrides_model: false,
             }
         }))
     }

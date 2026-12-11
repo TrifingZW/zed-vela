@@ -19,12 +19,20 @@ use language_model::{
 };
 use settings::{LanguageModelOverrideContent, SettingsStore};
 use ui::{
-    Button, ButtonStyle, Divider, DividerColor, Icon, KeyBinding, Label, LabelSize, Modal,
-    ModalFooter, ModalHeader, prelude::*,
+    Button, ButtonSize, ButtonStyle, Divider, DividerColor, Icon, IconName, IconSize, KeyBinding,
+    Label, LabelSize, Modal, ModalFooter, ModalHeader, prelude::*,
 };
 use workspace::{DismissDecision, ModalView, Workspace};
 
 type ModelKey = (LanguageModelProviderId, LanguageModelId);
+
+const PROVIDER_MODEL_PAGE_SIZE: usize = 40;
+
+#[derive(Clone)]
+enum Mode {
+    Providers,
+    Provider(LanguageModelProviderId),
+}
 
 #[derive(Clone, Copy)]
 enum LimitField {
@@ -49,15 +57,18 @@ struct ModelRow {
     effective_input_capacity: Option<u64>,
 }
 
-struct ProviderRow {
+struct ProviderSummary {
+    provider_id: LanguageModelProviderId,
     provider_name: SharedString,
     provider_icon: IconOrSvg,
-    models: Vec<ModelRow>,
+    override_count: usize,
 }
 
 pub(crate) struct ConfigureModelOverridesDialog {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    mode: Mode,
+    provider_model_limit: usize,
     search: Entity<Editor>,
     inputs: HashMap<ModelKey, ModelOverrideInputs>,
     error: Option<SharedString>,
@@ -83,12 +94,13 @@ impl ConfigureModelOverridesDialog {
         let focus_handle = cx.focus_handle();
         let search = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Search models", window, cx);
+            editor.set_placeholder_text("Search providers", window, cx);
             editor
         });
         let search_subscription =
-            cx.subscribe_in(&search, window, |_, _, event: &EditorEvent, _, cx| {
+            cx.subscribe_in(&search, window, |this, _, event: &EditorEvent, _, cx| {
                 if matches!(event, EditorEvent::BufferEdited) {
+                    this.inputs_dirty = true;
                     cx.notify();
                 }
             });
@@ -106,6 +118,8 @@ impl ConfigureModelOverridesDialog {
         Self {
             focus_handle,
             scroll_handle: ScrollHandle::new(),
+            mode: Mode::Providers,
+            provider_model_limit: PROVIDER_MODEL_PAGE_SIZE,
             search,
             inputs: HashMap::default(),
             error: None,
@@ -117,6 +131,60 @@ impl ConfigureModelOverridesDialog {
                 settings_subscription,
             ],
         }
+    }
+
+    fn open_provider(
+        &mut self,
+        provider_id: LanguageModelProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mode = Mode::Provider(provider_id);
+        self.provider_model_limit = PROVIDER_MODEL_PAGE_SIZE;
+        self.error = None;
+        self.inputs_dirty = true;
+        self.search.update(cx, |editor, cx| {
+            editor.set_text("", window, cx);
+            editor.set_placeholder_text("Search models", window, cx);
+        });
+        self.scroll_handle.set_offset(gpui::Point {
+            x: px(0.0),
+            y: px(0.0),
+        });
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_pending(cx);
+        if self.error.is_some() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        self.mode = Mode::Providers;
+        self.provider_model_limit = PROVIDER_MODEL_PAGE_SIZE;
+        self.error = None;
+        self.inputs_dirty = true;
+        self.search.update(cx, |editor, cx| {
+            editor.set_text("", window, cx);
+            editor.set_placeholder_text("Search providers", window, cx);
+        });
+        self.scroll_handle.set_offset(gpui::Point {
+            x: px(0.0),
+            y: px(0.0),
+        });
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn show_more(&mut self, cx: &mut Context<Self>) {
+        self.provider_model_limit = self
+            .provider_model_limit
+            .saturating_add(PROVIDER_MODEL_PAGE_SIZE);
+        self.inputs_dirty = true;
+        cx.notify();
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -216,38 +284,46 @@ impl ConfigureModelOverridesDialog {
     }
 
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.all_rows(cx);
+        let Mode::Provider(provider_id) = &self.mode else {
+            self.inputs.clear();
+            return;
+        };
+        let provider_id = provider_id.clone();
+        let query = self.search.read(cx).text(cx).trim().to_lowercase();
+        let rows = filter_model_rows(self.provider_model_rows(&provider_id, cx), &query);
+        let rows = rows
+            .into_iter()
+            .take(self.provider_model_limit)
+            .collect::<Vec<_>>();
         let mut keys = HashSet::default();
 
-        for provider in rows {
-            for row in provider.models {
-                keys.insert(row.key.clone());
-                let inputs = self.inputs.entry(row.key.clone()).or_insert_with(|| {
-                    Self::create_inputs(row.key.clone(), row.overrides, row.defaults, window, cx)
-                });
+        for row in rows {
+            keys.insert(row.key.clone());
+            let inputs = self.inputs.entry(row.key.clone()).or_insert_with(|| {
+                Self::create_inputs(row.key.clone(), row.overrides, row.defaults, window, cx)
+            });
 
-                Self::sync_input(
-                    &inputs.max_token_count,
-                    row.overrides.max_token_count,
-                    row.defaults.0,
-                    window,
-                    cx,
-                );
-                Self::sync_input(
-                    &inputs.max_input_tokens,
-                    row.overrides.max_input_tokens,
-                    row.defaults.1,
-                    window,
-                    cx,
-                );
-                Self::sync_input(
-                    &inputs.max_output_tokens,
-                    row.overrides.max_output_tokens,
-                    row.defaults.2,
-                    window,
-                    cx,
-                );
-            }
+            Self::sync_input(
+                &inputs.max_token_count,
+                row.overrides.max_token_count,
+                row.defaults.0,
+                window,
+                cx,
+            );
+            Self::sync_input(
+                &inputs.max_input_tokens,
+                row.overrides.max_input_tokens,
+                row.defaults.1,
+                window,
+                cx,
+            );
+            Self::sync_input(
+                &inputs.max_output_tokens,
+                row.overrides.max_output_tokens,
+                row.defaults.2,
+                window,
+                cx,
+            );
         }
 
         self.inputs.retain(|key, _| keys.contains(key));
@@ -356,53 +432,27 @@ impl ConfigureModelOverridesDialog {
         }
     }
 
-    fn all_rows(&self, cx: &App) -> Vec<ProviderRow> {
+    fn provider_summaries(&self, cx: &App) -> Vec<ProviderSummary> {
         let registry = LanguageModelRegistry::read_global(cx);
-        let mut providers: BTreeMap<LanguageModelProviderId, ProviderRow> = BTreeMap::default();
+        let mut providers: BTreeMap<LanguageModelProviderId, ProviderSummary> = BTreeMap::default();
 
         for provider in registry.visible_providers() {
             let provider_id = provider.id();
-            let entry = providers
+            providers
                 .entry(provider_id.clone())
-                .or_insert_with(|| ProviderRow {
+                .or_insert_with(|| ProviderSummary {
+                    provider_id,
                     provider_name: provider.name().0,
                     provider_icon: provider.icon(),
-                    models: Vec::new(),
+                    override_count: 0,
                 });
-
-            for model in registry.provided_models_without_overrides(&provider_id, cx) {
-                let overrides = registry
-                    .model_override_for(&provider_id, &model.id)
-                    .unwrap_or_default();
-                let mut effective = model.clone();
-                effective.apply_overrides(overrides);
-                entry.models.push(ModelRow {
-                    key: (provider_id.clone(), model.id.clone()),
-                    model_name: model.name().0.clone(),
-                    model_id: model.id.0.clone(),
-                    defaults: (
-                        Some(model.max_token_count),
-                        Some(model.max_input_tokens),
-                        model.max_output_tokens,
-                    ),
-                    overrides,
-                    effective_input_capacity: Some(input_capacity(&effective)),
-                });
-            }
         }
 
-        for ((provider_id, model_id), overrides) in registry.model_overrides() {
-            let already_listed = providers.get(provider_id).is_some_and(|provider| {
-                provider.models.iter().any(|model| &model.key.1 == model_id)
-            });
-            if already_listed {
-                continue;
-            }
-
-            let provider = registry.provider(provider_id);
-            let entry = providers
-                .entry(provider_id.clone())
-                .or_insert_with(|| ProviderRow {
+        for (provider_id, _) in registry.model_overrides().keys() {
+            let entry = providers.entry(provider_id.clone()).or_insert_with(|| {
+                let provider = registry.provider(provider_id);
+                ProviderSummary {
+                    provider_id: provider_id.clone(),
                     provider_name: provider
                         .as_ref()
                         .map(|provider| provider.name().0)
@@ -411,9 +461,50 @@ impl ConfigureModelOverridesDialog {
                         .as_ref()
                         .map(|provider| provider.icon())
                         .unwrap_or_default(),
-                    models: Vec::new(),
-                });
-            entry.models.push(ModelRow {
+                    override_count: 0,
+                }
+            });
+            entry.override_count += 1;
+        }
+
+        providers.into_values().collect()
+    }
+
+    fn provider_model_rows(
+        &self,
+        provider_id: &LanguageModelProviderId,
+        cx: &App,
+    ) -> Vec<ModelRow> {
+        let registry = LanguageModelRegistry::read_global(cx);
+        let mut rows = Vec::new();
+        let mut listed = HashSet::default();
+
+        for model in registry.provided_models_without_overrides(provider_id, cx) {
+            let overrides = registry
+                .model_override_for(provider_id, &model.id)
+                .unwrap_or_default();
+            let mut effective = model.clone();
+            effective.apply_overrides(overrides);
+            listed.insert(model.id.clone());
+            rows.push(ModelRow {
+                key: (provider_id.clone(), model.id.clone()),
+                model_name: model.name().0.clone(),
+                model_id: model.id.0.clone(),
+                defaults: (
+                    Some(model.max_token_count),
+                    Some(model.max_input_tokens),
+                    model.max_output_tokens,
+                ),
+                overrides,
+                effective_input_capacity: Some(input_capacity(&effective)),
+            });
+        }
+
+        for ((override_provider_id, model_id), overrides) in registry.model_overrides() {
+            if override_provider_id != provider_id || listed.contains(model_id) {
+                continue;
+            }
+            rows.push(ModelRow {
                 key: (provider_id.clone(), model_id.clone()),
                 model_name: model_id.0.clone(),
                 model_id: model_id.0.clone(),
@@ -423,34 +514,48 @@ impl ConfigureModelOverridesDialog {
             });
         }
 
-        providers.into_values().collect()
+        rows
     }
 
-    fn filtered_rows(&self, rows: Vec<ProviderRow>, cx: &App) -> Vec<ProviderRow> {
+    fn filter_provider_summaries(
+        &self,
+        rows: Vec<ProviderSummary>,
+        cx: &App,
+    ) -> Vec<ProviderSummary> {
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         if query.is_empty() {
             return rows;
         }
 
         rows.into_iter()
-            .filter_map(|mut provider| {
-                let provider_matches = provider
+            .filter(|provider| {
+                provider
                     .provider_name
                     .as_ref()
                     .to_lowercase()
-                    .contains(&query);
-                provider.models.retain(|model| {
-                    provider_matches
-                        || model.model_name.as_ref().to_lowercase().contains(&query)
-                        || model.model_id.as_ref().to_lowercase().contains(&query)
-                });
-                (!provider.models.is_empty()).then_some(provider)
+                    .contains(&query)
+                    || provider
+                        .provider_id
+                        .0
+                        .as_ref()
+                        .to_lowercase()
+                        .contains(&query)
             })
             .collect()
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.filtered_rows(self.all_rows(cx), cx);
+        let query = self.search.read(cx).text(cx).trim().to_lowercase();
+        let content = match &self.mode {
+            Mode::Providers => {
+                let rows = self.filter_provider_summaries(self.provider_summaries(cx), cx);
+                self.render_provider_list(rows, cx)
+            }
+            Mode::Provider(provider_id) => {
+                let rows = filter_model_rows(self.provider_model_rows(provider_id, cx), &query);
+                self.render_provider_models(rows, cx)
+            }
+        };
 
         v_flex()
             .w_full()
@@ -468,7 +573,102 @@ impl ConfigureModelOverridesDialog {
             .when_some(self.error.clone(), |this, error| {
                 this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
             })
-            .when(rows.is_empty(), |this| {
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_provider_list(
+        &self,
+        providers: Vec<ProviderSummary>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .when(providers.is_empty(), |this| {
+                this.child(
+                    Label::new("No providers match the current search.")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .children(
+                providers
+                    .into_iter()
+                    .map(|provider| self.render_provider_summary(provider, cx))
+                    .collect::<Vec<_>>(),
+            )
+            .into_any_element()
+    }
+
+    fn render_provider_summary(
+        &self,
+        provider: ProviderSummary,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let provider_id = provider.provider_id;
+        let icon = match provider.provider_icon {
+            IconOrSvg::Svg(path) => Icon::from_external_svg(path),
+            IconOrSvg::Icon(name) => Icon::new(name),
+        }
+        .color(Color::Muted);
+        let override_label = match provider.override_count {
+            0 => "No overrides".to_string(),
+            1 => "1 model overridden".to_string(),
+            count => format!("{count} models overridden"),
+        };
+
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .justify_between()
+            .gap_4()
+            .py_1()
+            .child(
+                h_flex().min_w_0().gap_2().child(icon).child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(Label::new(provider.provider_name))
+                        .child(
+                            Label::new(override_label)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                ),
+            )
+            .child(
+                Button::new(format!("open-model-overrides-{}", provider_id.0), "Open")
+                    .style(ButtonStyle::OutlinedGhost)
+                    .size(ButtonSize::Medium)
+                    .end_icon(
+                        Icon::new(IconName::ChevronRight)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .tab_index(0isize)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_provider(provider_id.clone(), window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_provider_models(&self, rows: Vec<ModelRow>, cx: &mut Context<Self>) -> AnyElement {
+        let total = rows.len();
+        let remaining = total.saturating_sub(self.provider_model_limit);
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .child(
+                Label::new(format!("{total} models"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .when(total == 0, |this| {
                 this.child(
                     Label::new("No models match the current search.")
                         .size(LabelSize::Small)
@@ -477,28 +677,20 @@ impl ConfigureModelOverridesDialog {
             })
             .children(
                 rows.into_iter()
-                    .map(|provider| self.render_provider(provider, cx))
-                    .collect::<Vec<_>>(),
-            )
-            .into_any_element()
-    }
-
-    fn render_provider(&self, provider: ProviderRow, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .child(render_provider_header(
-                provider.provider_name,
-                provider.provider_icon,
-            ))
-            .children(
-                provider
-                    .models
-                    .into_iter()
+                    .take(self.provider_model_limit)
                     .map(|model| self.render_model(model, cx))
                     .collect::<Vec<_>>(),
             )
+            .when(remaining > 0, |this| {
+                this.child(
+                    Button::new(
+                        "show-more-model-overrides",
+                        format!("Show {} more", remaining.min(PROVIDER_MODEL_PAGE_SIZE)),
+                    )
+                    .style(ButtonStyle::OutlinedGhost)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_more(cx))),
+                )
+            })
             .into_any_element()
     }
 
@@ -587,20 +779,45 @@ impl ConfigureModelOverridesDialog {
             .into_any_element()
     }
 
-    fn render_header(&self) -> ModalHeader {
-        ModalHeader::new().headline("Model Overrides")
+    fn render_header(&self, cx: &App) -> ModalHeader {
+        match &self.mode {
+            Mode::Providers => ModalHeader::new().headline("Model Overrides"),
+            Mode::Provider(provider_id) => {
+                let provider_name = LanguageModelRegistry::read_global(cx)
+                    .provider(provider_id)
+                    .map(|provider| provider.name().0)
+                    .unwrap_or_else(|| provider_id.0.clone());
+                ModalHeader::new().headline(provider_name)
+            }
+        }
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> ModalFooter {
         let cancel_binding = KeyBinding::for_action_in(&menu::Cancel, &self.focus_handle, cx);
 
-        ModalFooter::new().end_slot(
-            h_flex().gap_2().child(
-                Button::new("close-model-overrides", "Done")
-                    .key_binding(cancel_binding)
-                    .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
+        match &self.mode {
+            Mode::Providers => ModalFooter::new().end_slot(
+                h_flex().gap_2().child(
+                    Button::new("close-model-overrides", "Done")
+                        .key_binding(cancel_binding)
+                        .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
+                ),
             ),
-        )
+            Mode::Provider(_) => ModalFooter::new().end_slot(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("back-from-model-overrides", "Back")
+                            .style(ButtonStyle::OutlinedGhost)
+                            .key_binding(cancel_binding)
+                            .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
+                    )
+                    .child(
+                        Button::new("close-model-overrides", "Done")
+                            .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
+                    ),
+            ),
+        }
     }
 }
 
@@ -634,7 +851,7 @@ impl Render for ConfigureModelOverridesDialog {
             self.inputs_dirty = false;
         }
 
-        let header = self.render_header();
+        let header = self.render_header(cx);
         let footer = self.render_footer(cx);
         let body = self.render_body(cx);
 
@@ -646,7 +863,11 @@ impl Render for ConfigureModelOverridesDialog {
                 this.focus_handle.focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
-                this.dismiss(window, cx);
+                if matches!(this.mode, Mode::Providers) {
+                    this.dismiss(window, cx);
+                } else {
+                    this.go_back(window, cx);
+                }
             }))
             .child(
                 Modal::new("configure-model-overrides", None)
@@ -665,26 +886,6 @@ impl Render for ConfigureModelOverridesDialog {
                     .footer(footer),
             )
     }
-}
-
-fn render_provider_header(provider_name: SharedString, icon: IconOrSvg) -> impl IntoElement {
-    let icon = match icon {
-        IconOrSvg::Svg(path) => Icon::from_external_svg(path),
-        IconOrSvg::Icon(name) => Icon::new(name),
-    }
-    .color(Color::Muted);
-
-    v_flex()
-        .w_full()
-        .gap_1p5()
-        .child(
-            h_flex().gap_1p5().child(icon).child(
-                Label::new(provider_name)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            ),
-        )
-        .child(Divider::horizontal().color(DividerColor::BorderFaded))
 }
 
 fn render_limit_field(
@@ -730,6 +931,18 @@ fn input_capacity(model: &LanguageModel) -> u64 {
             .max_token_count
             .saturating_sub(model.max_output_tokens.unwrap_or(0)),
     )
+}
+
+fn filter_model_rows(mut rows: Vec<ModelRow>, query: &str) -> Vec<ModelRow> {
+    if query.is_empty() {
+        return rows;
+    }
+
+    rows.retain(|model| {
+        model.model_name.as_ref().to_lowercase().contains(query)
+            || model.model_id.as_ref().to_lowercase().contains(query)
+    });
+    rows
 }
 
 fn parse_token_limit(text: &str) -> Result<Option<u64>, SharedString> {

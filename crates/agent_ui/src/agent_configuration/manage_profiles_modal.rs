@@ -379,7 +379,9 @@ impl ManageProfilesModal {
                 // Don't offer tools the agent can't actually use: tools gated
                 // behind an inactive feature flag are silently dropped before
                 // they reach the model (#56778).
-                supported_by_provider && agent::tool_feature_flag_enabled(name, cx)
+                supported_by_provider
+                    && *name != "submit_review"
+                    && agent::tool_feature_flag_enabled(name, cx)
             })
             .map(Arc::from)
             .collect();

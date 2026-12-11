@@ -168,6 +168,7 @@ pub fn command_category_from_meta(meta: Option<&acp_v2::Meta>) -> Option<Command
 
 /// Key used in ACP ToolCall meta to store the session id and message indexes
 pub const SUBAGENT_SESSION_INFO_META_KEY: &str = "subagent_session_info";
+pub const REVIEWER_MESSAGE_META_KEY: &str = "reviewer_message";
 
 pub const SANDBOX_AUTHORIZATION_META_KEY: &str = "sandbox_authorization";
 
@@ -332,6 +333,27 @@ pub fn subagent_session_info_from_meta(meta: &Option<acp_v2::Meta>) -> Option<Su
         .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewerMessageMeta {
+    pub review_id: String,
+    pub review_session_id: acp_v2::SessionId,
+    pub round: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserMessageAuthor {
+    #[default]
+    Developer,
+    Reviewer(ReviewerMessageMeta),
+}
+
+impl UserMessageAuthor {
+    pub fn is_reviewer(&self) -> bool {
+        matches!(self, Self::Reviewer(_))
+    }
+}
+
 #[derive(Debug)]
 pub struct UserMessage {
     pub identity: MessageIdentity,
@@ -340,6 +362,7 @@ pub struct UserMessage {
     pub is_optimistic: bool,
     pub content: MessageContent,
     pub indented: bool,
+    pub author: UserMessageAuthor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,7 +384,12 @@ pub enum MessageKind {
 impl UserMessage {
     fn to_markdown(&self, cx: &App) -> String {
         let mut markdown = String::new();
-        writeln!(markdown, "## User").unwrap();
+        let heading = if self.author.is_reviewer() {
+            "Review Agent"
+        } else {
+            "User"
+        };
+        writeln!(markdown, "## {heading}").unwrap();
         writeln!(markdown).unwrap();
         writeln!(markdown, "{}", self.content.to_markdown(cx)).unwrap();
         writeln!(markdown).unwrap();
@@ -439,7 +467,7 @@ pub struct AssistantMessage {
 impl AssistantMessage {
     pub fn to_markdown(&self, cx: &App) -> String {
         format!(
-            "## Assistant\n\n{}\n\n",
+            "# Agent\n\n{}\n\n",
             self.chunks
                 .iter()
                 .map(|chunk| chunk.to_markdown(cx))
@@ -3878,6 +3906,7 @@ fn stop_reason_from_v1(reason: &acp_v1::StopReason) -> Option<acp_v2::StopReason
 pub struct AcpThread {
     session_info: AgentSessionInfo,
     parent_session_id: Option<acp_v2::SessionId>,
+    is_review_session: bool,
     /// Child sessions this session owns, such as subagents, in registration order.
     subagents: IndexMap<acp_v2::SessionId, Entity<AcpThread>>,
     /// Set when this session is an ACP subagent announced by its parent.
@@ -4257,6 +4286,7 @@ impl AcpThread {
         let receipt_submissions = connection.receipt_submissions(&session_id, cx);
         Self {
             parent_session_id,
+            is_review_session: false,
             session_info: AgentSessionInfo {
                 session_id,
                 work_dirs,
@@ -4371,6 +4401,14 @@ impl AcpThread {
 
     pub fn parent_session_id(&self) -> Option<&acp_v2::SessionId> {
         self.parent_session_id.as_ref()
+    }
+
+    pub fn is_review_session(&self) -> bool {
+        self.is_review_session
+    }
+
+    pub fn set_review_session(&mut self, is_review_session: bool) {
+        self.is_review_session = is_review_session;
     }
 
     pub fn prompt_capabilities(&self) -> &acp_v2::PromptCapabilities {
@@ -6293,6 +6331,7 @@ impl AcpThread {
                         is_optimistic: false,
                         content: MessageContent::default(),
                         indented: injected_continuation,
+                        author: UserMessageAuthor::default(),
                     }));
                 self.conversation_tree.record_entry_push();
                 Ok((MessageLocation::User { entry_index }, created_branch))
@@ -6467,6 +6506,7 @@ impl AcpThread {
                     is_optimistic,
                     content,
                     indented,
+                    author: UserMessageAuthor::default(),
                 }),
                 cx,
             );
@@ -8297,6 +8337,39 @@ impl AcpThread {
         content: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.upsert_local_user_message_with_author(
+            id,
+            content,
+            UserMessageAuthor::Developer,
+            None,
+            cx,
+        )
+    }
+
+    pub fn upsert_local_user_message_with_meta(
+        &mut self,
+        id: ClientUserMessageId,
+        content: Vec<acp_v2::ContentBlock>,
+        meta: Option<acp_v2::Meta>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.upsert_local_user_message_with_author(
+            id,
+            content,
+            UserMessageAuthor::Developer,
+            meta,
+            cx,
+        )
+    }
+
+    pub fn upsert_local_user_message_with_author(
+        &mut self,
+        id: ClientUserMessageId,
+        content: Vec<acp_v2::ContentBlock>,
+        author: UserMessageAuthor,
+        meta: Option<acp_v2::Meta>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let previous_entry_count = self.entries.len();
         let (location, created_branch) =
             self.keyed_message_location(MessageKind::User, id.message_id(), cx)?;
@@ -8310,6 +8383,10 @@ impl AcpThread {
             };
             message.client_id = Some(id);
             message.is_optimistic = false;
+            message.author = author;
+            if meta.is_some() {
+                message.meta = meta;
+            }
             message
                 .content
                 .replace_prompt(content, &language_registry, path_style, cx);
@@ -8370,6 +8447,7 @@ impl AcpThread {
                             is_optimistic: true,
                             content: block,
                             indented: false,
+                            author: UserMessageAuthor::default(),
                         }),
                         cx,
                     );
@@ -11083,10 +11161,7 @@ mod tests {
             content.to_markdown(cx)
         });
         thread.read_with(cx, |thread, cx| {
-            assert_eq!(
-                thread.to_markdown(cx),
-                format!("## Assistant\n\n{whole}\n\n")
-            );
+            assert_eq!(thread.to_markdown(cx), format!("# Agent\n\n{whole}\n\n"));
         });
 
         for (content, preview) in [
@@ -16830,7 +16905,7 @@ mod tests {
 
             Hello from Zed!
 
-            ## Assistant
+            # Agent
 
             <thinking>
             Thinking hard!
@@ -20159,6 +20234,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_reviewer_user_message_exports_as_review_agent(cx: &mut App) {
+        let message = UserMessage {
+            identity: MessageIdentity::Legacy(None),
+            meta: None,
+            client_id: None,
+            is_optimistic: false,
+            content: MessageContent::default(),
+            indented: false,
+            author: UserMessageAuthor::Reviewer(ReviewerMessageMeta {
+                review_id: "review-1".into(),
+                review_session_id: acp_v2::SessionId::new("review-session"),
+                round: 1,
+            }),
+        };
+        assert!(message.to_markdown(cx).starts_with("## Review Agent\n"));
+    }
+
+    #[gpui::test]
     fn test_context_compaction_exports_status(cx: &mut App) {
         for (status, expected_label) in [
             (acp_v2::CompactionStatus::InProgress, "In Progress"),
@@ -21305,7 +21398,7 @@ mod tests {
 
                     hello
 
-                    ## Assistant
+                    # Agent
 
                     HELLO
 
@@ -21327,7 +21420,7 @@ mod tests {
 
                     hello
 
-                    ## Assistant
+                    # Agent
 
                     HELLO
 
@@ -27513,9 +27606,9 @@ mod tests {
                     thread.to_markdown(cx),
                     concat!(
                         "## User\n\nfirst\n\n",
-                        "## Assistant\n\nfirst reply\n\n",
+                        "# Agent\n\nfirst reply\n\n",
                         "## User\n\nsecond\n\n",
-                        "## Assistant\n\nsecond reply\n\n",
+                        "# Agent\n\nsecond reply\n\n",
                     )
                 );
                 assert!(!thread.had_error());

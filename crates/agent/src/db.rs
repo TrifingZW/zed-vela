@@ -73,6 +73,12 @@ pub struct DbThread {
     #[serde(default)]
     pub subagent_context: Option<crate::SubagentContext>,
     #[serde(default)]
+    pub review_context: Option<crate::ReviewContext>,
+    #[serde(default)]
+    pub review_outcomes: Vec<crate::ReviewOutcome>,
+    #[serde(default)]
+    pub auto_review_settings: crate::AutoReviewSettings,
+    #[serde(default)]
     pub speed: Option<Speed>,
     #[serde(default)]
     pub thinking_enabled: bool,
@@ -193,6 +199,9 @@ impl SharedThread {
             model: self.model,
             profile: None,
             subagent_context: None,
+            review_context: None,
+            review_outcomes: Vec::new(),
+            auto_review_settings: Default::default(),
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,
@@ -284,6 +293,7 @@ impl DbThread {
                         // MessageId from old format can't be meaningfully converted, so generate a new one
                         id,
                         content: Arc::from(content),
+                        author: crate::UserMessageAuthor::Developer,
                     })
                 }
                 language_model::Role::Assistant => {
@@ -383,6 +393,9 @@ impl DbThread {
             model: thread.model,
             profile: thread.profile,
             subagent_context: None,
+            review_context: None,
+            review_outcomes: Vec::new(),
+            auto_review_settings: Default::default(),
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,
@@ -571,7 +584,13 @@ impl ThreadsDatabase {
         let parent_id = thread
             .subagent_context
             .as_ref()
-            .map(|ctx| ctx.parent_thread_id.0.clone());
+            .map(|ctx| ctx.parent_thread_id.0.clone())
+            .or_else(|| {
+                thread
+                    .review_context
+                    .as_ref()
+                    .map(|ctx| ctx.parent_session_id.0.clone())
+            });
         let serialized_folder_paths = folder_paths.serialize();
         let (folder_paths_str, folder_paths_order_str): (Option<String>, Option<String>) =
             if folder_paths.is_empty() {
@@ -1010,6 +1029,9 @@ mod tests {
             model: None,
             profile: None,
             subagent_context: None,
+            review_context: None,
+            review_outcomes: Vec::new(),
+            auto_review_settings: Default::default(),
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,

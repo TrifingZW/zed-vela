@@ -4597,7 +4597,7 @@ async fn test_agent_connection(cx: &mut TestAppContext) {
 
                 abc
 
-                ## Assistant
+                # Agent
 
                 def
 
@@ -6234,7 +6234,7 @@ async fn test_subagent_tool_call_end_to_end(cx: &mut TestAppContext) {
 
             subagent task prompt
 
-            ## Assistant
+            # Agent
 
             subagent task response
 
@@ -6254,7 +6254,7 @@ async fn test_subagent_tool_call_end_to_end(cx: &mut TestAppContext) {
 
             Prompt
 
-            ## Assistant
+            # Agent
 
             spawning subagent
 
@@ -6263,7 +6263,7 @@ async fn test_subagent_tool_call_end_to_end(cx: &mut TestAppContext) {
 
             subagent task response
 
-            ## Assistant
+            # Agent
 
             Response
 
@@ -6385,7 +6385,7 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
 
             subagent task prompt
 
-            ## Assistant
+            # Agent
 
             subagent task response 1
 
@@ -6411,7 +6411,7 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
 
             Prompt
 
-            ## Assistant
+            # Agent
 
             spawning subagent
 
@@ -6422,7 +6422,7 @@ async fn test_subagent_tool_output_does_not_include_thinking(cx: &mut TestAppCon
 
             subagent task response 2
 
-            ## Assistant
+            # Agent
 
             Response
 
@@ -6544,7 +6544,7 @@ async fn test_subagent_tool_call_cancellation_during_task_prompt(cx: &mut TestAp
 
                 Prompt
 
-                ## Assistant
+                # Agent
 
                 spawning subagent
 
@@ -6758,7 +6758,7 @@ async fn test_subagent_tool_resume_session(cx: &mut TestAppContext) {
 
             do the first task
 
-            ## Assistant
+            # Agent
 
             first task response
 
@@ -6766,7 +6766,7 @@ async fn test_subagent_tool_resume_session(cx: &mut TestAppContext) {
 
             do the follow-up task
 
-            ## Assistant
+            # Agent
 
             follow-up task response
 

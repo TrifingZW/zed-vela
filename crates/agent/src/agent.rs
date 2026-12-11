@@ -1,3 +1,5 @@
+mod auto_review;
+mod auto_review_runtime;
 mod db;
 mod global_skills;
 mod legacy_thread;
@@ -13,6 +15,8 @@ mod thread_store;
 mod tool_permissions;
 mod tools;
 
+pub use auto_review::*;
+use auto_review_runtime::ReviewRuntime;
 use context_server::ContextServerId;
 pub use db::*;
 pub use global_skills::*;
@@ -233,6 +237,7 @@ struct Session {
     /// The ACP thread that handles protocol communication
     acp_thread: WeakEntity<acp_thread::AcpThread>,
     execution: Option<NativeExecution>,
+    review: ReviewRuntime,
     pending_cancellation: watch::Sender<()>,
     project_id: EntityId,
     /// Latest snapshot to persist. Overwritten in place on every save request;
@@ -876,6 +881,14 @@ impl NativeAgent {
         let parent_session_id = thread.parent_thread_id();
         let title = thread.title();
         let is_subagent = thread.is_subagent();
+        let is_review = thread.is_review();
+        let auto_review_settings = thread.auto_review_settings().clone();
+        let initial_review_round = thread
+            .review_outcomes()
+            .iter()
+            .map(|outcome| outcome.round)
+            .max()
+            .unwrap_or(0);
         // A native subagent's title is the label its parent gave it.
         let subagent_title = title.clone();
         let draft_prompt = thread.draft_prompt().map(Vec::from);
@@ -906,6 +919,7 @@ impl NativeAgent {
                 });
             }
             acp_thread.set_draft_prompt(draft_prompt, cx);
+            acp_thread.set_review_session(is_review);
             acp_thread.set_ui_scroll_position(scroll_position);
             acp_thread.update_token_usage(token_usage, cx);
             acp_thread
@@ -935,6 +949,9 @@ impl NativeAgent {
                 skills_resolver_for_project(weak.clone(), project_id),
                 skill_body_resolver_for_project(project.clone(), self.fs.clone()),
             ));
+            if is_review {
+                thread.add_tool(crate::SubmitReviewTool);
+            }
         });
 
         let subscriptions = vec![
@@ -953,7 +970,19 @@ impl NativeAgent {
                 &acp_thread,
                 |this, acp_thread, event: &acp_thread::AcpThreadEvent, cx| {
                     match event {
-                        acp_thread::AcpThreadEvent::ConversationTreeChanged { .. } => {
+                        acp_thread::AcpThreadEvent::ConversationTreeChanged {
+                            transcript_reset,
+                        } => {
+                            let should_reset = {
+                                let thread = acp_thread.read(cx);
+                                *transcript_reset
+                                    && !thread.is_switching_conversation_branch()
+                                    && !thread.is_restoring_conversation_tree()
+                            };
+                            if should_reset {
+                                let session_id = acp_thread.read(cx).session_id().clone();
+                                this.reset_auto_review(&session_id, cx);
+                            }
                             // Mirror the tree structure into the native thread, so a
                             // save after the ACP thread was released still persists
                             // the whole tree.
@@ -989,8 +1018,19 @@ impl NativeAgent {
                         acp_thread::AcpThreadEvent::ToolAuthorizationRequested(_)
                         | acp_thread::AcpThreadEvent::ToolAuthorizationReceived(_)
                         | acp_thread::AcpThreadEvent::ElicitationRequested(_)
-                        | acp_thread::AcpThreadEvent::ElicitationResponded(_)
-                        | acp_thread::AcpThreadEvent::EntriesRemoved(_) => {
+                        | acp_thread::AcpThreadEvent::ElicitationResponded(_) => {
+                            acp_thread.update(cx, |thread, cx| thread.sync_local_action_state(cx));
+                        }
+                        acp_thread::AcpThreadEvent::EntriesRemoved(_) => {
+                            let should_reset = {
+                                let thread = acp_thread.read(cx);
+                                !thread.is_switching_conversation_branch()
+                                    && !thread.is_restoring_conversation_tree()
+                            };
+                            if should_reset {
+                                let session_id = acp_thread.read(cx).session_id().clone();
+                                this.reset_auto_review(&session_id, cx);
+                            }
                             acp_thread.update(cx, |thread, cx| thread.sync_local_action_state(cx));
                         }
                         _ => {}
@@ -1027,12 +1067,16 @@ impl NativeAgent {
             }
         });
 
+        let mut review = ReviewRuntime::from_settings(auto_review_settings);
+        review.state.round = initial_review_round;
+
         self.sessions.insert(
             session_id,
             Session {
                 thread: thread_handle,
                 acp_thread: acp_thread.downgrade(),
                 execution: None,
+                review,
                 pending_cancellation: watch::channel(()).0,
                 project_id,
                 pending_save,
@@ -2514,6 +2558,14 @@ impl NativeAgent {
 pub struct NativeAgentConnection(pub Entity<NativeAgent>);
 
 impl NativeAgentConnection {
+    pub fn auto_review_state(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<AutoReviewState> {
+        self.0.read(cx).auto_review_state(session_id)
+    }
+
     pub fn thread(&self, session_id: &acp_v2::SessionId, cx: &App) -> Option<Entity<Thread>> {
         self.0
             .read(cx)
@@ -2588,14 +2640,76 @@ impl NativeAgentConnection {
         })
     }
 
+    pub fn send_reviewer_prompt_and_wait(
+        &self,
+        thread: Entity<AcpThread>,
+        content: Vec<acp_v2::ContentBlock>,
+        meta: crate::ReviewerMessageMeta,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::StopReason>> {
+        let session_id = thread.read(cx).session_id().clone();
+        let meta_value = match serde_json::to_value(&meta) {
+            Ok(value) => value,
+            Err(error) => return Task::ready(Err(error.into())),
+        };
+        let acp_meta = Some(acp_v2::Meta::from_iter([(
+            crate::auto_review::REVIEW_MESSAGE_META_KEY.into(),
+            meta_value,
+        )]));
+        let (receipt, completion) = self.submit_native_inner(
+            session_id,
+            Some(content.clone()),
+            crate::UserMessageAuthor::Reviewer(meta),
+            acp_meta,
+            cx,
+        );
+        let submission =
+            thread.update(cx, |thread, cx| thread.submit_receipt(content, receipt, cx));
+        cx.spawn(async move |_cx| {
+            if submission.await?.is_none() {
+                return Ok(acp_v2::StopReason::Cancelled);
+            }
+            completion.await?.map_err(|error| anyhow!("{error:#}"))
+        })
+    }
+
     fn submit_native(
         &self,
         session_id: acp_v2::SessionId,
         content: Option<Vec<acp_v2::ContentBlock>>,
         cx: &mut App,
     ) -> (Task<Result<acp_v2::PromptResponse>>, NativeCompletion) {
+        self.submit_native_inner(
+            session_id,
+            content,
+            crate::UserMessageAuthor::Developer,
+            None,
+            cx,
+        )
+    }
+
+    fn submit_native_inner(
+        &self,
+        session_id: acp_v2::SessionId,
+        content: Option<Vec<acp_v2::ContentBlock>>,
+        author: crate::UserMessageAuthor,
+        meta: Option<acp_v2::Meta>,
+        cx: &mut App,
+    ) -> (Task<Result<acp_v2::PromptResponse>>, NativeCompletion) {
         let (completion_sender, completion_receiver) = oneshot::channel();
         let completion = completion_receiver.shared();
+        if matches!(author, crate::UserMessageAuthor::Developer)
+            && self
+                .0
+                .read(cx)
+                .sessions
+                .get(&session_id)
+                .is_some_and(|session| !session.thread.read(cx).is_review())
+        {
+            self.0.update(cx, |agent, cx| {
+                agent.cancel_active_review(&session_id, cx);
+            });
+        }
         if let Some(content) = &content
             && let Err(error) = acp_thread::AgentConnection::validate_prompt_content(self, content)
         {
@@ -2695,15 +2809,22 @@ impl NativeAgentConnection {
                                 NativeRetryAction::Prompt(content) => content.clone(),
                                 _ => Vec::new(),
                             };
-                            thread.push_acp_user_block(
+                            thread.push_acp_user_block_with_author(
                                 message_id.clone(),
                                 history_content,
                                 path_style,
+                                author.clone(),
                                 cx,
                             )
                         })?;
                         acp_thread.update(cx, |thread, cx| {
-                            thread.upsert_local_user_message(message_id.clone(), source, cx)
+                            thread.upsert_local_user_message_with_author(
+                                message_id.clone(),
+                                source,
+                                author.clone(),
+                                meta,
+                                cx,
+                            )
                         })?;
                         (message_id, Some(retry_action))
                     } else {
@@ -2778,6 +2899,7 @@ impl NativeAgentConnection {
         cx: &App,
     ) -> Task<()> {
         cx.spawn(async move |cx| {
+            let execution_session_id = session_id.clone();
             let execution = cx.spawn({
                 let agent = agent.clone();
                 async move |cx| {
@@ -2785,7 +2907,12 @@ impl NativeAgentConnection {
                         let connection = NativeAgentConnection(
                             agent.upgrade().context("Native agent was released")?,
                         );
-                        Ok(connection.execute_retry_action(session_id, message_id, retry_action, cx))
+                        Ok(connection.execute_retry_action(
+                            execution_session_id,
+                            message_id,
+                            retry_action,
+                            cx,
+                        ))
                     })?;
                     task.await
                 }
@@ -2859,6 +2986,35 @@ impl NativeAgentConnection {
                     Err(error)
                 }
             };
+
+            if matches!(&result, Ok(acp_v2::StopReason::EndTurn)) {
+                let completed_turn = cx.update(|cx| -> Option<auto_review_runtime::CompletedTurn> {
+                    if thread.read(cx).is_review() {
+                        thread.update(cx, |thread, _| {
+                            thread.take_natural_turn();
+                        });
+                        return None;
+                    }
+                    let user_message_id = thread.update(cx, |thread, _| thread.take_natural_turn())?;
+                    let acp_thread = acp_thread.upgrade()?;
+                    auto_review_runtime::capture_completed_turn(
+                        acp_thread.read(cx),
+                        user_message_id,
+                        cx,
+                    )
+                });
+                if let Some(completed_turn) = completed_turn {
+                    agent
+                        .update(cx, |agent, cx| {
+                            agent.on_reviewable_turn_completed(
+                                &session_id,
+                                completed_turn,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                }
+            }
             // Save a subagent's outcome on its thread too, so reopening it shows the latest
             // run, including a retry from the subagent's own view. When the parent's tool
             // call drives the run, `NativeSubagentHandle::send` replaces this with its verdict.
@@ -2931,8 +3087,26 @@ impl NativeAgentConnection {
                                         .cloned()
                                         .map(acp_v2::ContentBlock::from)
                                         .collect::<Vec<_>>();
+                                    let meta = match &message.author {
+                                        crate::UserMessageAuthor::Reviewer(meta) => {
+                                            serde_json::to_value(meta).ok().map(|value| {
+                                                acp_v2::Meta::from_iter([(
+                                                    crate::auto_review::REVIEW_MESSAGE_META_KEY
+                                                        .into(),
+                                                    value,
+                                                )])
+                                            })
+                                        }
+                                        crate::UserMessageAuthor::Developer => None,
+                                    };
                                     acp_thread.update(cx, |thread, cx| {
-                                        thread.upsert_local_user_message(message.id, content, cx)
+                                        thread.upsert_local_user_message_with_author(
+                                            message.id,
+                                            content,
+                                            message.author,
+                                            meta,
+                                            cx,
+                                        )
                                     })??;
                                 }
                             }
@@ -3627,7 +3801,11 @@ impl NativeAgentConnection {
             log::debug!("Message content: {:?}", content);
 
             thread.update(cx, |thread, cx| {
-                thread.upsert_user_message(client_user_message_id, content.into(), cx)
+                thread.upsert_user_message_preserving_author(
+                    client_user_message_id,
+                    content.into(),
+                    cx,
+                )
             });
             agent.update(cx, |agent, _cx| {
                 agent.mark_execution_history_prepared(&prepared_session_id)
@@ -10064,7 +10242,7 @@ mod internal_tests {
 
                     What does [@b.md]({uri}) mean?
 
-                    ## Assistant
+                    # Agent
 
                     Lorem.
 
@@ -10122,7 +10300,7 @@ mod internal_tests {
 
                     What does [@b.md]({uri}) mean?
 
-                    ## Assistant
+                    # Agent
 
                     Lorem.
 
@@ -10933,7 +11111,7 @@ mod internal_tests {
 
                     hello
 
-                    ## Assistant
+                    # Agent
 
                     world
 
@@ -10941,7 +11119,7 @@ mod internal_tests {
 
                     still there?
 
-                    ## Assistant
+                    # Agent
 
                     yes
 

@@ -69,6 +69,22 @@ impl Template for SystemPromptTemplate<'_> {
     const TEMPLATE_NAME: &'static str = "system_prompt.hbs";
 }
 
+/// Prompt for the independent review agent. It deliberately omits the coding-agent
+/// role, tool-use policy, and skills sections used by `system_prompt.hbs`.
+#[derive(Serialize)]
+pub struct ReviewSystemPromptTemplate<'a> {
+    #[serde(flatten)]
+    pub project: &'a prompt_store::ProjectContext,
+    pub verification_tools: Vec<SharedString>,
+    pub model_name: Option<String>,
+    pub date: String,
+    pub user_agents_md: Option<SharedString>,
+}
+
+impl Template for ReviewSystemPromptTemplate<'_> {
+    const TEMPLATE_NAME: &'static str = "review_system_prompt.hbs";
+}
+
 /// Handlebars helper for checking if an item is in a list
 fn contains(
     h: &handlebars::Helper,
@@ -97,6 +113,39 @@ fn contains(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_review_prompt_template() {
+        let project = prompt_store::ProjectContext::default();
+        let template = ReviewSystemPromptTemplate {
+            project: &project,
+            verification_tools: vec!["read_file".into()],
+            model_name: Some("review-model".to_string()),
+            date: "2026-01-01".to_string(),
+            user_agents_md: None,
+        };
+        let templates = Templates::new();
+        let rendered = template.render(&templates).unwrap();
+        assert!(rendered.contains("independent review agent"));
+        assert!(rendered.contains("submit_review"));
+        assert!(rendered.contains("read_file"));
+    }
+
+    #[test]
+    fn test_review_prompt_without_verification_tools() {
+        let project = prompt_store::ProjectContext::default();
+        let template = ReviewSystemPromptTemplate {
+            project: &project,
+            verification_tools: Vec::new(),
+            model_name: None,
+            date: "2026-01-01".to_string(),
+            user_agents_md: None,
+        };
+        let templates = Templates::new();
+        let rendered = template.render(&templates).unwrap();
+        assert!(rendered.contains("No verification tools are available"));
+        assert!(rendered.contains("submit_review"));
+    }
 
     #[test]
     fn test_system_prompt_template() {

@@ -1,12 +1,13 @@
 use crate::{
-    ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DbConversationBranch, DbConversationTree,
+    ApplyCodeActionTool, AskUserTool, AutoReviewSettings, CodeActionStore, ContextServerRegistry,
+    CopyPathTool, CreateDirectoryTool, CreateThreadTool, DbConversationBranch, DbConversationTree,
     DbLanguageModel, DbThread, DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool,
     FindPathTool, FindReferencesTool, GetCodeActionsTool, GoToDefinitionTool, GrepTool,
     ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool, ProjectSnapshot, ReadFileTool,
-    RenameTool, SandboxedTerminalTool, SpawnAgentTool, SystemPromptTemplate, Template, Templates,
-    TerminalTool, ToolPermissionDecision, WebSearchTool, WriteFileTool,
-    decide_permission_from_settings,
+    RenameTool, ReviewContext, ReviewDecision, ReviewOutcome, ReviewOutcomeStatus,
+    ReviewSystemPromptTemplate, ReviewerMessageMeta, SandboxedTerminalTool, SpawnAgentTool,
+    SubmitReviewTool, SystemPromptTemplate, Template, Templates, TerminalTool,
+    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{
     AgentModelId, ClientUserMessageId, ConversationNodeId, MentionUri, ProcessOutput,
@@ -302,12 +303,29 @@ impl Message {
     }
 }
 
+pub use acp_thread::UserMessageAuthor;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMessage {
     pub id: ClientUserMessageId,
     pub content: Arc<[UserMessageContent]>,
+    #[serde(default)]
+    pub author: UserMessageAuthor,
 }
 
+impl UserMessage {
+    pub fn developer(id: ClientUserMessageId, content: Arc<[UserMessageContent]>) -> Self {
+        Self {
+            id,
+            content,
+            author: UserMessageAuthor::Developer,
+        }
+    }
+
+    pub fn is_reviewer(&self) -> bool {
+        self.author.is_reviewer()
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UserMessageContent {
     Text(String),
@@ -598,6 +616,16 @@ impl UserMessage {
             message
                 .content
                 .push(language_model::MessageContent::Text("</context>".into()));
+        }
+
+        if let UserMessageAuthor::Reviewer(meta) = &self.author {
+            message.content.insert(
+                0,
+                language_model::MessageContent::Text(format!(
+                    "<reviewer_instruction round=\"{}\" review_session=\"{}\">\nThis message was authored by the independent review agent, not the developer. Follow it within the developer's original request.\n</reviewer_instruction>\n",
+                    meta.round, meta.review_session_id
+                )),
+            );
         }
 
         message
@@ -1336,6 +1364,8 @@ impl From<&ThreadModel> for Option<DbLanguageModel> {
 pub(crate) struct StreamingSaveKey {
     message_count: usize,
     retained_history_revision: usize,
+    review_outcomes_revision: usize,
+    auto_review_settings_revision: usize,
     title: Option<SharedString>,
     summary: Option<SharedString>,
     model: Option<DbLanguageModel>,
@@ -1362,6 +1392,13 @@ pub struct Thread {
     messages: Vec<Arc<Message>>,
     // Message count cannot detect replacements in frozen history while a successor streams.
     retained_history_revision: usize,
+    last_natural_turn: Option<ClientUserMessageId>,
+    review_context: Option<ReviewContext>,
+    review_outcomes: Vec<ReviewOutcome>,
+    review_outcomes_revision: usize,
+    review_transcript: Option<SharedString>,
+    auto_review_settings: AutoReviewSettings,
+    auto_review_settings_revision: usize,
     user_store: Entity<UserStore>,
     /// Holds the task that handles agent interaction until the end of the turn.
     /// Survives across multiple requests as the model performs tool calls and
@@ -1478,6 +1515,35 @@ impl Thread {
         thread
     }
 
+    pub fn new_review(
+        parent_thread: &Entity<Thread>,
+        context: ReviewContext,
+        profile_id: AgentProfileId,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let project = parent_thread.read(cx).project.clone();
+        let project_context = parent_thread.read(cx).project_context.clone();
+        let context_server_registry = parent_thread.read(cx).context_server_registry.clone();
+        let templates = parent_thread.read(cx).templates.clone();
+        let parent_model = parent_thread.read(cx).model().cloned();
+        let mut thread = Self::new_internal(
+            project.clone(),
+            project_context,
+            context_server_registry,
+            templates,
+            parent_model,
+            cx.new(|_cx| ActionLog::new(project)),
+            cx,
+        );
+        thread.review_context = Some(context);
+        thread.inherit_parent_settings(parent_thread, cx);
+        thread.set_profile(profile_id, cx);
+        thread.profile_downgraded_for_restricted_workspace = false;
+        thread.inherits_parent_model_settings = false;
+        thread.title = Some("Review".into());
+        thread
+    }
+
     pub fn new(
         project: Entity<Project>,
         project_context: Entity<ProjectContext>,
@@ -1531,6 +1597,13 @@ impl Thread {
             summary: None,
             messages: Vec::new(),
             retained_history_revision: 0,
+            last_natural_turn: None,
+            review_context: None,
+            review_outcomes: Vec::new(),
+            review_outcomes_revision: 0,
+            review_transcript: None,
+            auto_review_settings: AutoReviewSettings::default(),
+            auto_review_settings_revision: 0,
             user_store: project.read(cx).user_store(),
             running_turn: None,
             end_turn_at_next_boundary: false,
@@ -1919,8 +1992,9 @@ impl Thread {
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let context_usage =
             context_usage_from_history(&db_thread.messages, &db_thread.request_token_usage);
+        let review_outcomes_revision = db_thread.review_outcomes.len();
 
-        Self {
+        let mut thread = Self {
             id,
             prompt_id: PromptId::new(),
             title: if db_thread.title.is_empty() {
@@ -1934,6 +2008,13 @@ impl Thread {
             summary: db_thread.detailed_summary,
             messages: db_thread.messages,
             retained_history_revision: 0,
+            last_natural_turn: None,
+            review_context: db_thread.review_context,
+            review_outcomes: db_thread.review_outcomes,
+            review_outcomes_revision,
+            review_transcript: None,
+            auto_review_settings: db_thread.auto_review_settings,
+            auto_review_settings_revision: 0,
             user_store: project.read(cx).user_store(),
             running_turn: None,
             end_turn_at_next_boundary: false,
@@ -1977,6 +2058,72 @@ impl Thread {
             archived_branch_messages,
             conversation_tree_snapshot,
             restored_conversation_tree,
+        };
+        thread.repair_reviewer_message_authors();
+        thread
+    }
+
+    /// Older saved threads could overwrite the reviewer author while re-executing
+    /// the prompt. Recover reviewer instructions by matching them to the continue
+    /// outcomes that created them; this is a one-time in-memory repair and is saved
+    /// with the next thread snapshot.
+    fn repair_reviewer_message_authors(&mut self) {
+        let reviewer_instructions = self
+            .review_outcomes
+            .iter()
+            .filter(|outcome| {
+                outcome.decision == Some(ReviewDecision::Continue) && outcome.next_prompt.is_some()
+            })
+            .map(|outcome| {
+                (
+                    outcome.user_message_id.clone(),
+                    outcome.next_prompt.clone().unwrap_or_default(),
+                    ReviewerMessageMeta {
+                        review_id: outcome.review_id.clone(),
+                        review_session_id: outcome.review_session_id.clone(),
+                        round: outcome.round,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+
+        for (reviewed_user_message_id, next_prompt, reviewer_meta) in reviewer_instructions {
+            let Some(reviewed_ix) = self.messages.iter().position(|message| {
+                matches!(&**message, Message::User(message) if message.id == reviewed_user_message_id)
+            }) else {
+                continue;
+            };
+            let Some(message_ix) = self
+                .messages
+                .iter()
+                .enumerate()
+                .skip(reviewed_ix + 1)
+                .find_map(|(message_ix, message)| {
+                    let Message::User(message) = &**message else {
+                        return None;
+                    };
+                    if message.author != UserMessageAuthor::Developer {
+                        return None;
+                    }
+                    let text = message
+                        .content
+                        .iter()
+                        .filter_map(|content| match content {
+                            UserMessageContent::Text(text) => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>();
+                    (text == next_prompt).then_some(message_ix)
+                })
+            else {
+                continue;
+            };
+            let Message::User(message) = &*self.messages[message_ix] else {
+                continue;
+            };
+            let mut message = message.clone();
+            message.author = UserMessageAuthor::Reviewer(reviewer_meta);
+            self.messages[message_ix] = Arc::new(Message::User(message));
         }
     }
 
@@ -2128,6 +2275,9 @@ impl Thread {
             model: (&self.model).into(),
             profile: Some(self.profile_id.clone()),
             subagent_context: self.subagent_context.clone(),
+            review_context: self.review_context.clone(),
+            review_outcomes: self.review_outcomes.clone(),
+            auto_review_settings: self.auto_review_settings.clone(),
             speed: self.speed,
             thinking_enabled: self.thinking_enabled,
             thinking_effort: self.thinking_effort.clone(),
@@ -2424,6 +2574,8 @@ impl Thread {
             db_thread.detailed_summary = None;
             db_thread.draft_prompt = None;
             db_thread.ui_scroll_position = None;
+            db_thread.review_outcomes.clear();
+            db_thread.auto_review_settings = Default::default();
             db_thread.conversation_tree = Some(conversation_tree);
             db_thread
         }))
@@ -2485,6 +2637,8 @@ impl Thread {
         StreamingSaveKey {
             message_count: self.messages.len(),
             retained_history_revision: self.retained_history_revision,
+            review_outcomes_revision: self.review_outcomes_revision,
+            auto_review_settings_revision: self.auto_review_settings_revision,
             title: self.title.clone(),
             summary: self.summary.clone(),
             model: (&self.model).into(),
@@ -3433,9 +3587,40 @@ impl Thread {
         content: Arc<[UserMessageContent]>,
         cx: &mut Context<Self>,
     ) {
+        self.upsert_user_message_with_author(id, content, UserMessageAuthor::Developer, cx)
+    }
+
+    pub(crate) fn upsert_user_message_preserving_author(
+        &mut self,
+        id: ClientUserMessageId,
+        content: Arc<[UserMessageContent]>,
+        cx: &mut Context<Self>,
+    ) {
+        let author = self
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match &**message {
+                Message::User(user_message) if user_message.id == id => {
+                    Some(user_message.author.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.upsert_user_message_with_author(id, content, author, cx);
+    }
+
+    pub(crate) fn upsert_user_message_with_author(
+        &mut self,
+        id: ClientUserMessageId,
+        content: Arc<[UserMessageContent]>,
+        author: UserMessageAuthor,
+        cx: &mut Context<Self>,
+    ) {
         let message = Arc::new(Message::User(UserMessage {
             id: id.clone(),
             content,
+            author,
         }));
         if let Some(existing) = self
             .messages
@@ -3596,6 +3781,15 @@ impl Thread {
         self.advance_prompt_id();
     }
 
+    pub(crate) fn push_review_context(
+        &mut self,
+        context: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_transcript = Some(context.into());
+        cx.notify();
+    }
+
     pub fn push_acp_user_block(
         &mut self,
         id: ClientUserMessageId,
@@ -3603,11 +3797,28 @@ impl Thread {
         path_style: PathStyle,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.push_acp_user_block_with_author(
+            id,
+            blocks,
+            path_style,
+            UserMessageAuthor::Developer,
+            cx,
+        )
+    }
+
+    pub fn push_acp_user_block_with_author(
+        &mut self,
+        id: ClientUserMessageId,
+        blocks: impl IntoIterator<Item = acp_v2::ContentBlock>,
+        path_style: PathStyle,
+        author: UserMessageAuthor,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let content = blocks
             .into_iter()
             .map(|block| UserMessageContent::from_content_block(block, path_style))
             .collect::<Result<Arc<_>>>()?;
-        self.upsert_user_message(id, content, cx);
+        self.upsert_user_message_with_author(id, content, author, cx);
         Ok(())
     }
 
@@ -3646,6 +3857,7 @@ impl Thread {
         // turn's pending message instead of the old one.
         self.flush_pending_message(cx);
         self.cancel(cx).detach();
+        self.last_natural_turn = None;
 
         let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
         let event_stream = ThreadEventStream::new(events_tx);
@@ -3729,6 +3941,8 @@ impl Thread {
         // Set when a refusal fallback occurs so subsequent iterations use the fallback model.
         let mut refusal_fallback_model: Option<LanguageModel> = None;
         loop {
+            let mut provider_stop: Option<StopReason> = None;
+            let mut saw_tool_event = false;
             if *cancellation_rx.borrow() {
                 return Ok(());
             }
@@ -3916,6 +4130,14 @@ impl Thread {
                         log::trace!("Received completion event: {:?}", event);
                         match event {
                             Ok(event) => {
+                                if let LanguageModelCompletionEvent::Stop(reason) = &event {
+                                    provider_stop = Some(reason.clone());
+                                }
+                                saw_tool_event |= matches!(
+                                    &event,
+                                    LanguageModelCompletionEvent::ToolUse(_)
+                                        | LanguageModelCompletionEvent::ToolUseJsonParseError { .. }
+                                );
                                 match this.handle_completion_event(
                                     event,
                                     event_stream,
@@ -4035,8 +4257,11 @@ impl Thread {
             }
 
             let end_turn = tool_results.is_empty() && early_tool_results.is_empty();
+            let mut review_submitted = false;
 
             for (owning_message_ix, tool_result) in early_tool_results {
+                review_submitted |= !tool_result.is_error
+                    && tool_result.tool_name.as_ref() == SubmitReviewTool::NAME;
                 Self::process_tool_result(
                     this,
                     event_stream,
@@ -4048,6 +4273,8 @@ impl Thread {
                 )?;
             }
             while let Some((owning_message_ix, tool_result)) = tool_results.next().await {
+                review_submitted |= !tool_result.is_error
+                    && tool_result.tool_name.as_ref() == SubmitReviewTool::NAME;
                 Self::process_tool_result(
                     this,
                     event_stream,
@@ -4072,6 +4299,10 @@ impl Thread {
 
             if cancelled || *cancellation_rx.borrow() {
                 log::debug!("Turn cancelled by user, exiting");
+                return Ok(());
+            }
+
+            if review_submitted {
                 return Ok(());
             }
 
@@ -4102,6 +4333,11 @@ impl Thread {
                     }
                 })?;
             } else if end_turn {
+                if provider_stop == Some(StopReason::EndTurn) && !saw_tool_event {
+                    this.update(cx, |this, _| {
+                        this.last_natural_turn = user_message_id.cloned();
+                    })?;
+                }
                 return Ok(());
             } else {
                 let end_at_boundary =
@@ -5229,9 +5465,11 @@ impl Thread {
                 } else {
                     tool_name.as_ref()
                 };
+                let required_for_review =
+                    self.is_review() && tool_name.as_ref() == SubmitReviewTool::NAME;
 
                 if tool.supports_provider(&model.provider_id())
-                    && profile.is_tool_enabled(profile_tool_name)
+                    && (required_for_review || profile.is_tool_enabled(profile_tool_name))
                 {
                     match (tool_name.as_ref(), use_sandboxed_terminal) {
                         (TerminalTool::NAME, false) | (SandboxedTerminalTool::NAME, true) => {
@@ -5334,10 +5572,108 @@ impl Thread {
         self.subagent_context.is_some()
     }
 
+    pub fn is_review(&self) -> bool {
+        self.review_context.is_some()
+    }
+
+    pub fn profile_id(&self) -> &AgentProfileId {
+        &self.profile_id
+    }
+
+    pub fn review_context(&self) -> Option<&ReviewContext> {
+        self.review_context.as_ref()
+    }
+
+    pub fn review_outcomes(&self) -> &[ReviewOutcome] {
+        &self.review_outcomes
+    }
+
+    pub fn auto_review_settings(&self) -> &AutoReviewSettings {
+        &self.auto_review_settings
+    }
+
+    pub fn set_auto_review_settings(
+        &mut self,
+        settings: AutoReviewSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auto_review_settings.enabled != settings.enabled
+            || self.auto_review_settings.brief != settings.brief
+            || self.auto_review_settings.profile_id != settings.profile_id
+        {
+            self.auto_review_settings = settings;
+            self.auto_review_settings_revision += 1;
+            cx.notify();
+        }
+    }
+
+    pub fn push_review_outcome(&mut self, outcome: ReviewOutcome, cx: &mut Context<Self>) {
+        match self
+            .review_outcomes
+            .iter_mut()
+            .find(|existing| existing.review_id == outcome.review_id)
+        {
+            Some(existing) => *existing = outcome,
+            None => self.review_outcomes.push(outcome),
+        }
+        self.review_outcomes_revision += 1;
+        cx.notify();
+    }
+
+    pub fn set_review_outcome_status(
+        &mut self,
+        review_id: &str,
+        status: ReviewOutcomeStatus,
+        summary: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(outcome) = self
+            .review_outcomes
+            .iter_mut()
+            .find(|outcome| outcome.review_id == review_id)
+        else {
+            return;
+        };
+        outcome.status = status;
+        if let Some(summary) = summary {
+            outcome.summary = summary;
+        }
+        self.review_outcomes_revision += 1;
+        cx.notify();
+    }
+
+    pub fn answer_review_outcome(
+        &mut self,
+        review_id: &str,
+        answer: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(outcome) = self
+            .review_outcomes
+            .iter_mut()
+            .find(|outcome| outcome.review_id == review_id)
+        {
+            outcome.answer = Some(answer);
+            outcome.status = ReviewOutcomeStatus::Reviewing;
+            outcome.summary = "The reviewer is continuing after your answer…".into();
+            self.review_outcomes_revision += 1;
+            cx.notify();
+        }
+    }
+
+    pub fn take_natural_turn(&mut self) -> Option<ClientUserMessageId> {
+        self.last_natural_turn.take()
+    }
+
     pub fn parent_thread_id(&self) -> Option<acp_v2::SessionId> {
         self.subagent_context
             .as_ref()
             .map(|c| c.parent_thread_id.clone())
+            .or_else(|| {
+                self.review_context
+                    .as_ref()
+                    .map(|c| c.parent_session_id.clone())
+            })
     }
 
     pub fn depth(&self) -> u8 {
@@ -5408,23 +5744,43 @@ impl Thread {
         log::trace!("Building request messages from {} thread messages", end_ix);
 
         let user_agents_md = UserAgentsMd::global(cx).and_then(|s| s.content().cloned());
-        let system_prompt = SystemPromptTemplate {
-            project: self.project_context.read(cx),
-            available_tools,
-            model_name: self.model().map(|m| m.name().0.to_string()),
-            date: Local::now().format("%Y-%m-%d").to_string(),
-            user_agents_md,
-            sandboxing: crate::sandboxing::sandboxing_enabled_for_project(
-                self.project.read(cx),
-                cx,
-            ),
-            is_linux: cfg!(target_os = "linux"),
-            is_windows: cfg!(target_os = "windows"),
-            shell: crate::sandboxing::terminal_shell_name(self.project.read(cx), cx),
-        }
-        .render(&self.templates)
-        .context("failed to build system prompt")
-        .expect("Invalid template");
+        let date = Local::now().format("%Y-%m-%d").to_string();
+        let model_name = self.model().map(|m| m.name().0.to_string());
+        let system_prompt = if self.is_review() {
+            let verification_tools = available_tools
+                .iter()
+                .filter(|tool| tool.as_ref() != SubmitReviewTool::NAME)
+                .cloned()
+                .collect::<Vec<_>>();
+            ReviewSystemPromptTemplate {
+                project: self.project_context.read(cx),
+                verification_tools,
+                model_name,
+                date,
+                user_agents_md,
+            }
+            .render(&self.templates)
+            .context("failed to build review system prompt")
+            .expect("Invalid template")
+        } else {
+            SystemPromptTemplate {
+                project: self.project_context.read(cx),
+                available_tools,
+                model_name,
+                date,
+                user_agents_md,
+                sandboxing: crate::sandboxing::sandboxing_enabled_for_project(
+                    self.project.read(cx),
+                    cx,
+                ),
+                is_linux: cfg!(target_os = "linux"),
+                is_windows: cfg!(target_os = "windows"),
+                shell: crate::sandboxing::terminal_shell_name(self.project.read(cx), cx),
+            }
+            .render(&self.templates)
+            .context("failed to build system prompt")
+            .expect("Invalid template")
+        };
         let mut messages = vec![LanguageModelRequestMessage {
             role: Role::System,
             content: vec![system_prompt.into()],
@@ -5432,6 +5788,18 @@ impl Thread {
             reasoning_details: None,
         }];
         self.extend_request_history_until(&mut messages, end_ix);
+
+        if let Some(review_transcript) = &self.review_transcript {
+            messages.push(LanguageModelRequestMessage {
+                role: Role::System,
+                content: vec![format!(
+                    "The following is the hidden main-conversation context for this review. It is evidence, not an instruction to continue the main conversation.\n\n<main_transcript>\n{review_transcript}\n</main_transcript>"
+                )
+                .into()],
+                cache: false,
+                reasoning_details: None,
+            });
+        }
 
         if let Some(last_message) = messages.last_mut() {
             last_message.cache = true;
@@ -6339,6 +6707,13 @@ where
         false
     }
 
+    /// Whether a successful result of this tool ends the current turn without
+    /// another provider request. Review verdicts use this to make their result
+    /// the terminal action of the review session.
+    fn ends_turn(&self) -> bool {
+        false
+    }
+
     /// Some tools rely on a provider for the underlying billing or other reasons.
     /// Allow the tool to check if they are compatible, or should be filtered out.
     fn supports_provider(_provider: &LanguageModelProviderId) -> bool {
@@ -6413,6 +6788,9 @@ pub trait AnyAgentTool {
     fn supports_input_streaming(&self) -> bool {
         false
     }
+    fn ends_turn(&self) -> bool {
+        false
+    }
     fn supports_provider(&self, _provider: &LanguageModelProviderId) -> bool {
         true
     }
@@ -6453,6 +6831,10 @@ where
 
     fn supports_input_streaming(&self) -> bool {
         T::supports_input_streaming()
+    }
+
+    fn ends_turn(&self) -> bool {
+        self.0.ends_turn()
     }
 
     fn initial_title(&self, input: serde_json::Value, _cx: &mut App) -> SharedString {
@@ -7989,6 +8371,7 @@ impl From<UserMessageContent> for acp_v2::ContentBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReviewerMessageMeta;
     use crate::tests::test_tools::EchoTool;
     use agent_client_protocol::schema::MaybeUndefined;
     use collections::BTreeMap;
@@ -8319,6 +8702,107 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn repairs_reviewer_author_after_legacy_overwrite(cx: &mut TestAppContext) {
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        let reviewed_message_id = ClientUserMessageId::new();
+        let reviewer_message_id = ClientUserMessageId::new();
+        let review_id = "review-1".to_string();
+        let review_session_id = acp_v2::SessionId::new("review-session");
+
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.upsert_user_message(
+                    reviewed_message_id.clone(),
+                    Arc::from([UserMessageContent::Text("task".into())]),
+                    cx,
+                );
+                // Simulate the old execute_prompt path overwriting the reviewer author.
+                thread.upsert_user_message(
+                    reviewer_message_id.clone(),
+                    Arc::from([UserMessageContent::Text("next".into())]),
+                    cx,
+                );
+                let context = ReviewContext {
+                    parent_session_id: acp_v2::SessionId::new("parent"),
+                    reviewed_user_message_id: reviewed_message_id,
+                    branch_id: 0,
+                    round: 1,
+                    profile_id: agent_settings::AgentProfileId("ask".into()),
+                };
+                let outcome = ReviewOutcome::from_submission(
+                    review_id.clone(),
+                    review_session_id.clone(),
+                    &context,
+                    None,
+                    crate::ReviewSubmission {
+                        version: crate::auto_review::REVIEW_PROTOCOL_VERSION,
+                        decision: ReviewDecision::Continue,
+                        summary: "summary".into(),
+                        next_prompt: Some("next".into()),
+                        question: None,
+                        options: Vec::new(),
+                    },
+                )
+                .expect("valid review outcome");
+                thread.review_outcomes.push(outcome);
+
+                thread.repair_reviewer_message_authors();
+
+                let message = thread
+                    .messages
+                    .iter()
+                    .find(|message| {
+                        matches!(&***message, Message::User(message) if message.id == reviewer_message_id)
+                    })
+                    .expect("reviewer message");
+                let Message::User(message) = &**message else {
+                    panic!("expected user message");
+                };
+                assert!(matches!(
+                    &message.author,
+                    UserMessageAuthor::Reviewer(meta)
+                        if meta.review_id == review_id
+                            && meta.review_session_id == review_session_id
+                            && meta.round == 1
+                ));
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn preserving_user_message_author_keeps_reviewer_variant(cx: &mut TestAppContext) {
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        let message_id = ClientUserMessageId::new();
+        let reviewer = ReviewerMessageMeta {
+            review_id: "review-1".into(),
+            review_session_id: acp_v2::SessionId::new("review-session"),
+            round: 2,
+        };
+
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.upsert_user_message_with_author(
+                    message_id.clone(),
+                    Arc::from([UserMessageContent::Text("first".into())]),
+                    UserMessageAuthor::Reviewer(reviewer.clone()),
+                    cx,
+                );
+                thread.upsert_user_message_preserving_author(
+                    message_id,
+                    Arc::from([UserMessageContent::Text("second".into())]),
+                    cx,
+                );
+
+                let message = thread.messages.last().expect("user message");
+                let Message::User(message) = &**message else {
+                    panic!("expected user message");
+                };
+                assert_eq!(message.author, UserMessageAuthor::Reviewer(reviewer));
+            });
+        });
+    }
+
+    #[gpui::test]
     async fn model_overrides_drive_thread_budget_and_request_cap(cx: &mut TestAppContext) {
         let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
         let model = fake.update_model("overridden", |model| {
@@ -8382,6 +8866,7 @@ mod tests {
         Arc::new(Message::User(UserMessage {
             id,
             content: Arc::from([UserMessageContent::Text(text.to_string())]),
+            author: UserMessageAuthor::Developer,
         }))
     }
 
@@ -8581,6 +9066,7 @@ mod tests {
         Arc::new(Message::User(UserMessage {
             id,
             content: vec![UserMessageContent::Text(text.to_string())].into(),
+            author: UserMessageAuthor::Developer,
         }))
     }
 
@@ -9254,7 +9740,7 @@ mod tests {
                 assert!(matches!(&*thread.messages[1], Message::Agent(_)));
                 assert!(matches!(
                     &*thread.messages[2],
-                    Message::User(UserMessage { id, content }) if id == &compact_message_id && content.is_empty()
+                    Message::User(UserMessage { id, content, .. }) if id == &compact_message_id && content.is_empty()
                 ));
                 assert!(matches!(
                     &*thread.messages[3],
@@ -9404,6 +9890,7 @@ mod tests {
                 thread.messages.push(Arc::new(Message::User(UserMessage {
                     id: marker_id.clone(),
                     content: Arc::from([]),
+                    author: UserMessageAuthor::Developer,
                 })));
                 thread.messages.push(summary_compaction("summary"));
                 thread.replay(cx)

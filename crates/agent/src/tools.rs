@@ -1,5 +1,5 @@
 mod apply_code_action_tool;
-mod ask_user_tool;
+pub(crate) mod ask_user_tool;
 mod context_server_registry;
 mod copy_path_tool;
 mod create_directory_tool;
@@ -23,6 +23,7 @@ mod read_file_tool;
 mod rename_tool;
 mod skill_tool;
 mod spawn_agent_tool;
+mod submit_review_tool;
 mod symbol_locator;
 mod terminal_tool;
 mod tool_permissions;
@@ -92,6 +93,7 @@ pub use read_file_tool::*;
 pub use rename_tool::*;
 pub use skill_tool::*;
 pub use spawn_agent_tool::*;
+pub use submit_review_tool::*;
 pub use symbol_locator::*;
 
 pub use terminal_tool::*;
@@ -218,6 +220,7 @@ tools! {
     RenameTool,
     SkillTool,
     SpawnAgentTool,
+    SubmitReviewTool,
     TerminalTool,
     WebSearchTool,
     WriteFileTool,

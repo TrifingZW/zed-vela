@@ -160,7 +160,7 @@ impl AgentTool for AskUserTool {
 ///   unless free text is also allowed (in which case picking is optional).
 /// - Allowing free text adds a text field, required only when there are no
 ///   options to choose from.
-fn build_schema(options: &[String], allow_free_text: bool) -> acp_v2::ElicitationSchema {
+pub(crate) fn build_schema(options: &[String], allow_free_text: bool) -> acp_v2::ElicitationSchema {
     let mut schema = acp_v2::ElicitationSchema::new();
 
     if !options.is_empty() {
@@ -194,7 +194,7 @@ fn build_schema(options: &[String], allow_free_text: bool) -> acp_v2::Elicitatio
 }
 
 /// Extracts a non-empty string value for `key` from an elicitation response.
-fn string_field(
+pub(crate) fn string_field(
     content: &IndexMap<String, acp_v2::ElicitationContentValue>,
     key: &str,
 ) -> Option<String> {

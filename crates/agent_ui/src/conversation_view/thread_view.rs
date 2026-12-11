@@ -21,6 +21,7 @@ use agent::{
 use agent_settings::UserAgentsMd;
 use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
 use cloud_api_types::{SubmitAgentThreadFeedbackBody, SubmitAgentThreadFeedbackCommentsBody};
+use editor::EditorEvent;
 use editor::actions::OpenExcerpts;
 use sandbox::{SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 
@@ -53,6 +54,7 @@ use url::Url;
 use util::markdown::source_position_from_fragment;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME, notifications::NotifyTaskExt as _};
 
+use super::auto_review_ui::review_meta;
 use super::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
 };
@@ -799,6 +801,9 @@ pub struct ThreadView {
     submission_reveal_tasks: HashMap<SubmissionId, Task<()>>,
     pub _subscriptions: Vec<Subscription>,
     pub message_editor: Entity<MessageEditor>,
+    pub(crate) auto_review_prompt_editor: Entity<Editor>,
+    pub(crate) auto_review_prompt_initialized: bool,
+
     pub add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub fast_mode_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1133,6 +1138,13 @@ impl ThreadView {
             editor
         });
 
+        let auto_review_prompt_editor = cx.new(|cx| {
+            let mut editor = Editor::auto_height(1, 5, window, cx);
+            editor.set_show_gutter(false, cx);
+            editor.set_placeholder_text("Instructions for the review agent (optional)", window, cx);
+            editor
+        });
+
         let show_codex_windows_warning = cfg!(windows)
             && project.upgrade().is_some_and(|p| p.read(cx).is_local())
             && agent_id.as_ref() == "Codex";
@@ -1222,6 +1234,15 @@ impl ThreadView {
             window,
             Self::handle_message_editor_event,
         ));
+        subscriptions.push(cx.subscribe_in(
+            &auto_review_prompt_editor,
+            window,
+            |this: &mut Self, _, event: &EditorEvent, _, cx| {
+                if matches!(event, EditorEvent::Edited { .. }) {
+                    this.persist_auto_review_prompt(cx);
+                }
+            },
+        ));
 
         if let Some(config_options_view) = &config_options_view {
             subscriptions.push(cx.observe(config_options_view, |_, _, cx| cx.notify()));
@@ -1280,8 +1301,13 @@ impl ThreadView {
                         }
                     },
                 ));
-                // The thread-only indicator follows the thread's mark.
-                subscriptions.push(cx.observe(&native_thread, |_, _, cx| cx.notify()));
+                // The thread-only indicator follows the thread's mark, and
+                // review cards can change an existing entry's height.
+                subscriptions.push(cx.observe(&native_thread, |this, _, cx| {
+                    this.list_state
+                        .remeasure_items(0..this.list_state.item_count());
+                    cx.notify();
+                }));
             }
         }
 
@@ -1396,6 +1422,9 @@ impl ThreadView {
             revealed_unsettled_submissions,
             submission_reveal_tasks: HashMap::default(),
             message_editor,
+            auto_review_prompt_editor,
+            auto_review_prompt_initialized: false,
+
             add_context_menu_handle: PopoverMenuHandle::default(),
             thinking_effort_menu_handle: PopoverMenuHandle::default(),
             fast_mode_menu_handle: PopoverMenuHandle::default(),
@@ -5752,6 +5781,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.thread.read(cx).is_review_session() {
+            return Empty.into_any_element();
+        }
         if self.is_subagent() {
             return h_flex()
                 .px_2()
@@ -5833,6 +5865,7 @@ impl ThreadView {
                     .flex_grow_0()
                     .justify_between()
                     .gap_2()
+                    .child(self.render_auto_review_prompt(window, cx))
                     .child(
                         v_flex()
                             .relative()
@@ -5889,6 +5922,7 @@ impl ThreadView {
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
                                     .child(self.render_follow_toggle(cx))
+                                    .child(self.render_auto_review_toggle(cx))
                                     .map(|this| match &self.config_options_view {
                                         Some(config_view) => this
                                             .children(config_view.read(cx).response_controls(cx)),
@@ -5994,6 +6028,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.thread.read(cx).is_review_session() {
+            return Empty.into_any_element();
+        }
         // Use the same horizontal inset as a user message bubble so the card's
         // edges line up with the bubbles above it. Applying the inset to both
         // this container and the max width keeps the widths equal whether or
@@ -7907,6 +7944,9 @@ impl ThreadView {
                 if message.content.source_blocks().is_empty() {
                     return Empty.into_any_element();
                 }
+                if let Some(meta) = review_meta(message) {
+                    return self.render_reviewer_message(entry_ix, message, &meta, window, cx);
+                }
                 let Some(editor) = self
                     .entry_view_state
                     .read(cx)
@@ -8265,6 +8305,12 @@ impl ThreadView {
         } else {
             primary
         };
+
+        let primary = v_flex()
+            .w_full()
+            .child(primary)
+            .child(self.render_review_cards(entry_ix, window, cx))
+            .into_any_element();
 
         let thread = self.thread.clone();
 
@@ -9229,7 +9275,7 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn render_message_content(
+    pub(super) fn render_message_content(
         &self,
         entry_ix: usize,
         chunk_ix: usize,
@@ -14807,10 +14853,14 @@ impl Render for ThreadView {
             )
             .child(conversation)
             .children(self.render_multi_root_callout(cx))
-            .children(match presentation {
-                Presentation::Assistant => self.render_activity_bar(window, cx),
-                // In Agent mode the activity bar is part of the composer card.
-                Presentation::Agent => None,
+            .children(if self.thread.read(cx).is_review_session() {
+                None
+            } else {
+                match presentation {
+                    Presentation::Assistant => self.render_activity_bar(window, cx),
+                    // In Agent mode the activity bar is part of the composer card.
+                    Presentation::Agent => None,
+                }
             })
             .when_some(
                 self.render_recoverable_submissions(cx),
@@ -15359,6 +15409,7 @@ mod tests {
                     cx,
                 ),
                 indented: false,
+                author: acp_thread::UserMessageAuthor::Developer,
             });
             let non_message = AgentThreadEntry::Elicitation(ElicitationEntryId("request".into()));
 

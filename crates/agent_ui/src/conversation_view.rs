@@ -20,9 +20,7 @@ use buffer_diff::BufferDiff;
 use client::zed_urls;
 use collections::{HashMap, HashSet, IndexMap};
 use editor::scroll::Autoscroll;
-use editor::{
-    Editor, EditorEvent, EditorMode, MultiBuffer, PathKey, SelectionEffects, SizingBehavior,
-};
+use editor::{Editor, EditorMode, MultiBuffer, PathKey, SelectionEffects, SizingBehavior};
 use file_icons::FileIcons;
 use futures::FutureExt as _;
 use gpui::{
@@ -107,6 +105,7 @@ const TOKEN_THRESHOLD: u64 = 250;
 
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
+mod auto_review_ui;
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
@@ -976,6 +975,55 @@ impl ConversationView {
         }
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
         cx.notify();
+    }
+
+    pub(super) fn open_review_session(
+        &mut self,
+        review_session_id: acp_v2::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thread_view(&review_session_id).is_some() {
+            self.navigate_to_thread(review_session_id, window, cx);
+            return;
+        }
+        let Some(connected) = self.as_connected() else {
+            return;
+        };
+        let connection = connected.connection.clone();
+        let work_dirs = self.project.read(cx).default_path_list(cx);
+        let load = connection.load_session(
+            review_session_id.clone(),
+            self.project.clone(),
+            work_dirs,
+            Some("Review".into()),
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let thread = load.await?;
+            this.update_in(cx, |this, window, cx| {
+                let Some(connected) = this.as_connected() else {
+                    return;
+                };
+                let conversation = connected.conversation.clone();
+                conversation.update(cx, |conversation, cx| {
+                    conversation.register_thread(thread.clone(), cx);
+                });
+                if !this
+                    .as_connected()
+                    .is_some_and(|connected| connected.threads.contains_key(&review_session_id))
+                {
+                    let view =
+                        this.new_thread_view(thread.clone(), conversation, false, None, window, cx);
+                    if let Some(connected) = this.as_connected_mut() {
+                        connected.threads.insert(review_session_id.clone(), view);
+                    }
+                }
+                this.navigate_to_thread(review_session_id.clone(), window, cx);
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn set_work_dirs(&mut self, work_dirs: PathList, cx: &mut Context<Self>) {
@@ -16646,10 +16694,7 @@ pub(crate) mod tests {
                 entries[0].to_markdown(cx),
                 "## User\n\nEdited message content\n\n"
             );
-            assert_eq!(
-                entries[1].to_markdown(cx),
-                "## Assistant\n\nNew Response\n\n"
-            );
+            assert_eq!(entries[1].to_markdown(cx), "# Agent\n\nNew Response\n\n");
 
             let entry_view_state = view
                 .active_thread()
@@ -17008,7 +17053,7 @@ pub(crate) mod tests {
 
                         Message 1
 
-                        ## Assistant
+                        # Agent
 
                         Message 1 resp
 
@@ -17042,7 +17087,7 @@ pub(crate) mod tests {
 
                         Message 1
 
-                        ## Assistant
+                        # Agent
 
                         Message 1 response
 
@@ -17075,7 +17120,7 @@ pub(crate) mod tests {
 
                         Message 1
 
-                        ## Assistant
+                        # Agent
 
                         Message 1 response
 
@@ -17083,7 +17128,7 @@ pub(crate) mod tests {
 
                         Message 2
 
-                        ## Assistant
+                        # Agent
 
                         Message 2 response
 

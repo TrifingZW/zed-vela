@@ -9026,9 +9026,8 @@ mod tests {
             .debug_bounds("agent-composer-card")
             .expect("Agent mode renders the composer as a floating card");
         assert!(card.size.width > px(0.));
-        let rem_size = cx.update(|_window, cx| {
-            ThemeSettings::get_global(cx).agent_ui_font_size(cx)
-        });
+        let rem_size =
+            cx.update(|_window, cx| ThemeSettings::get_global(cx).agent_ui_font_size(cx));
         let max_content_width = cx.update(|_window, cx| {
             AgentSettings::get_global(cx)
                 .agent_mode

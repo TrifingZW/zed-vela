@@ -4260,7 +4260,6 @@ impl AcpThread {
                 | AcpThreadEvent::TitleUpdated
                 | AcpThreadEvent::NoticesUpdated
                 | AcpThreadEvent::TokenUsageUpdated(_)
-                | AcpThreadEvent::EntryUpdated(_)
                 | AcpThreadEvent::ConversationTreeChanged { .. }
                 | AcpThreadEvent::Retry(_)
                 | AcpThreadEvent::SubagentSpawned(_)

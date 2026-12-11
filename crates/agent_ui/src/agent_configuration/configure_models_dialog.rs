@@ -693,8 +693,7 @@ impl ConfigureModelsDialog {
             |_, _, event: &language_model::Event, cx| match event {
                 language_model::Event::ProviderStateChanged(_)
                 | language_model::Event::AddedProvider(_)
-                | language_model::Event::RemovedProvider(_)
-                | language_model::Event::ProvidersChanged => cx.notify(),
+                | language_model::Event::RemovedProvider(_) => cx.notify(),
                 _ => {}
             },
         );
@@ -815,7 +814,7 @@ impl ConfigureModelsDialog {
     // -- Provider list ------------------------------------------------------
 
     fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let providers = LanguageModelRegistry::read_global(cx).visible_providers();
+        let providers = LanguageModelRegistry::read_global(cx).providers();
 
         let sections = providers
             .iter()

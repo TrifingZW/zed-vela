@@ -436,7 +436,7 @@ impl ConfigureModelOverridesDialog {
         let registry = LanguageModelRegistry::read_global(cx);
         let mut providers: BTreeMap<LanguageModelProviderId, ProviderSummary> = BTreeMap::default();
 
-        for provider in registry.visible_providers() {
+        for provider in registry.providers() {
             let provider_id = provider.id();
             providers
                 .entry(provider_id.clone())

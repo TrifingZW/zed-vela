@@ -8,10 +8,10 @@ use client::proto;
 use db::kvp::KeyValueStore;
 
 use gpui::{
-    Action, Anchor, AnyView, App, Axis, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div,
-    px,
+    Action, Anchor, AnyView, AnyWeakView, App, Axis, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement, Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window,
+    deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
@@ -1000,11 +1000,11 @@ impl Dock {
         }
     }
 
-    /// Looks up a panel hosted by this dock, zoomed or not, by its entity id.
-    pub(crate) fn panel_with_id(&self, id: EntityId) -> Option<&Arc<dyn PanelHandle>> {
+    /// Looks up a panel hosted by this dock by its view handle.
+    pub(crate) fn panel_with_view(&self, view: &AnyWeakView) -> Option<&Arc<dyn PanelHandle>> {
         self.panel_entries
             .iter()
-            .find(|entry| entry.panel.panel_id() == id)
+            .find(|entry| entry.panel.to_any().downgrade() == *view)
             .map(|entry| &entry.panel)
     }
 

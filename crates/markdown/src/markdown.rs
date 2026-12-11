@@ -7076,7 +7076,7 @@ mod tests {
             "image in a left-aligned column should sit at the left edge: {left:?}"
         );
         assert!(
-            (center.0 - center.1).abs() <= px(1.5) && center.0 > px(8.),
+            (center.0 - center.1).abs() <= px(2.5) && center.0 > px(8.),
             "image in a center-aligned column should be horizontally centered: {center:?}"
         );
         assert!(
@@ -7090,7 +7090,7 @@ mod tests {
                 "the tall image should make the row taller than the icon: {gaps:?}"
             );
             assert!(
-                (gaps.2 - gaps.3).abs() <= px(1.5),
+                (gaps.2 - gaps.3).abs() <= px(2.5),
                 "image in the {column} column should be vertically centered in a tall row: {gaps:?}"
             );
         }

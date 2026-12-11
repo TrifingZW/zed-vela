@@ -9383,12 +9383,11 @@ impl Workspace {
         let Some(zoomed) = self.zoomed_item() else {
             return PanelZoomStyle::DockAdjacent;
         };
-        let zoomed_id = zoomed.entity_id();
         self.all_docks()
             .iter()
             .find_map(|dock| {
                 dock.read(cx)
-                    .panel_with_id(zoomed_id)
+                    .panel_with_view(zoomed)
                     .map(|panel| panel.zoom_style(window, cx))
             })
             .unwrap_or(PanelZoomStyle::DockAdjacent)

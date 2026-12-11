@@ -2100,6 +2100,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -2497,6 +2498,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -2600,6 +2602,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -2687,6 +2690,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -2755,6 +2759,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -2867,6 +2872,7 @@ mod tests {
                 speed,
                 compact_at_tokens: None,
                 max_output_tokens: None,
+                max_output_tokens_overrides_model: false,
             };
 
             let response = into_open_ai_response(
@@ -2921,6 +2927,7 @@ mod tests {
                 speed,
                 compact_at_tokens: None,
                 max_output_tokens: None,
+                max_output_tokens_overrides_model: false,
             };
 
             let chat = into_open_ai(
@@ -2968,6 +2975,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         for (requested, model_maximum, expected) in [
@@ -3046,6 +3054,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -3089,6 +3098,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -3144,6 +3154,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -3238,6 +3249,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -3330,6 +3342,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let response = into_open_ai_response(
@@ -4661,6 +4674,7 @@ mod tests {
             speed: None,
             compact_at_tokens: None,
             max_output_tokens: None,
+            max_output_tokens_overrides_model: false,
         };
 
         let result = into_open_ai(

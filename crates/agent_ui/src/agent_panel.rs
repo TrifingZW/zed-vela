@@ -6240,6 +6240,7 @@ impl AgentPanel {
                             menu = menu
                                 .separator()
                                 .action("Profiles", Box::new(ManageProfiles::default()))
+                                .separator()
                                 .action(
                                     "Configure Models",
                                     Box::new(zed_actions::agent::ConfigureModels),
@@ -6251,6 +6252,7 @@ impl AgentPanel {
                         }
 
                         menu = menu
+                            .separator()
                             .action("Settings", Box::new(OpenSettings))
                             .separator()
                             .action("Toggle Threads Sidebar", Box::new(ToggleWorkspaceSidebar));

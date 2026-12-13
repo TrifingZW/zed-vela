@@ -281,29 +281,30 @@ impl NativeAgent {
         let was_busy = runtime.state.busy;
         let task = runtime.invalidate();
         runtime.state.has_turn = false;
-        let Some(mut target) = runtime.target.take() else {
-            return;
-        };
-        let attempt_id = target.card.dispatch_session_id.clone();
-        if was_busy {
-            target.pending_instruction = None;
-            target.card.status = DispatchOutcomeStatus::Interrupted;
-            target.card.decision = None;
-            target.card.next_prompt = None;
-            target.card.summary = if stopped {
-                "Dispatch stopped. Resume to generate a new Dispatch Brief.".into()
-            } else {
-                "The main conversation changed. Wait for a new completed turn.".into()
-            };
-            session.thread.update(cx, |thread, cx| {
-                thread.push_dispatch_outcome(target.card.clone(), cx)
-            });
+        let question = runtime.question.take();
+        let mut attempt_id = None;
+        if let Some(mut target) = runtime.target.take() {
+            attempt_id = Some(target.card.dispatch_session_id.clone());
+            if was_busy {
+                target.pending_instruction = None;
+                target.card.status = DispatchOutcomeStatus::Interrupted;
+                target.card.decision = None;
+                target.card.next_prompt = None;
+                target.card.summary = if stopped {
+                    "Dispatch stopped. Resume to generate a new Dispatch Brief.".into()
+                } else {
+                    "The main conversation changed. Wait for a new completed turn.".into()
+                };
+                session.thread.update(cx, |thread, cx| {
+                    thread.push_dispatch_outcome(target.card.clone(), cx)
+                });
+            }
+            if stopped && target.source.is_some() {
+                runtime.state.has_turn = true;
+                runtime.target = Some(target);
+            }
         }
-        if stopped && target.source.is_some() {
-            runtime.state.has_turn = true;
-            runtime.target = Some(target);
-        }
-        if let Some(id) = runtime.question.take()
+        if let Some(id) = question
             && let Some(main) = session.acp_thread.upgrade()
         {
             // Cancellation can originate inside AcpThread::cancel. Close only
@@ -314,7 +315,7 @@ impl NativeAgent {
             .detach();
         }
         drop(task);
-        if was_busy {
+        if was_busy && let Some(attempt_id) = attempt_id {
             self.cancel_session(&attempt_id);
         }
         cx.notify();
@@ -454,12 +455,12 @@ impl NativeAgent {
             return;
         };
         let runtime = &mut session.dispatch;
-        if let Some(previous) = runtime.target.take() {
-            if previous.card.answer.is_some() {
-                card.question = previous.card.question;
-                card.options = previous.card.options;
-                card.answer = previous.card.answer;
-            }
+        if let Some(previous) = runtime.target.take()
+            && previous.card.answer.is_some()
+        {
+            card.question = previous.card.question;
+            card.options = previous.card.options;
+            card.answer = previous.card.answer;
         }
         runtime.target = Some(Target {
             card,

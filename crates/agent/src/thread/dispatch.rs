@@ -7,44 +7,24 @@ use std::rc::Rc;
 
 const BRIEF_PROMPT: &str = include_str!("../prompts/dispatch_brief_prompt.txt");
 
+/// A dispatch attempt that cannot continue on the current main turn. Its captured
+/// brief source is dropped so a resume cannot replay the same broken history.
 #[derive(Clone, Debug)]
-pub(crate) enum DispatchPause {
-    Budget(String),
-    NewTurn(String),
-}
+pub(crate) struct DispatchPause(String);
 
 impl DispatchPause {
-    pub(crate) fn new_turn(message: String) -> anyhow::Error {
-        Self::NewTurn(message).into()
-    }
-
-    pub(crate) fn requires_new_turn(&self) -> bool {
-        matches!(self, Self::NewTurn(_))
+    pub(crate) fn new(message: impl Into<String>) -> anyhow::Error {
+        Self(message.into()).into()
     }
 }
 
 impl std::fmt::Display for DispatchPause {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Budget(reason) => write!(
-                formatter,
-                "{reason}. Adjust the model budget or dispatch prompt before resuming."
-            ),
-            Self::NewTurn(reason) => formatter.write_str(reason),
-        }
+        formatter.write_str(&self.0)
     }
 }
 
 impl std::error::Error for DispatchPause {}
-
-#[derive(PartialEq, Eq)]
-pub(crate) struct DispatchBudget {
-    model: (LanguageModelProviderId, LanguageModelId),
-    input: u64,
-    total: Option<u64>,
-    output: Option<u64>,
-    prompt: String,
-}
 
 #[derive(Default)]
 pub(super) struct DispatchState {
@@ -84,19 +64,6 @@ impl DispatchSource {
 
     pub(crate) async fn generate_brief(&self, cx: &mut AsyncApp) -> Result<String> {
         let request = self.brief_request();
-        let tokens = self
-            .provider
-            .count_input_tokens(&self.model, request.clone(), cx)
-            .await?;
-        let input = match tokens {
-            Some(tokens) => tokens,
-            None => estimate_request(&request)?,
-        };
-        check_capacity(
-            &self.model,
-            request.effective_max_output_tokens(self.model.max_output_tokens()),
-            input,
-        )?;
         let mut cost = RequestLog::new("brief", 1, &self.model);
         let mut events = self
             .provider
@@ -217,58 +184,7 @@ fn user_text(text: String) -> LanguageModelRequestMessage {
     }
 }
 
-fn check_capacity(model: &LanguageModel, output: Option<u64>, input: u64) -> Result<()> {
-    let capacity =
-        compaction_input_capacity(model.max_input_tokens(), model.max_total_tokens(), output);
-    ensure!(
-        output != Some(0) && capacity > 0 && input <= capacity,
-        DispatchPause::Budget(format!(
-            "Auto Dispatch input requires {input} tokens, available {capacity}"
-        ))
-    );
-    Ok(())
-}
-
-// Synchronous preflight and fallback for providers without a counter. Include tool schemas,
-// framing, opaque reasoning, images and tool results, not just the visible conversation.
-fn estimate(value: &impl Serialize) -> Result<u64> {
-    let encoded = serde_json::to_string(value)?;
-    let ascii = encoded.bytes().filter(u8::is_ascii).count();
-    Ok((ascii.div_ceil(3) + (encoded.len() - ascii).div_ceil(2)) as u64)
-}
-
-fn estimate_request(request: &LanguageModelRequest) -> Result<u64> {
-    Ok(estimate(&request.messages)?.saturating_add(estimate(&request.tools)?))
-}
-
-pub(super) fn check_request_capacity(
-    model: &LanguageModel,
-    request: &LanguageModelRequest,
-    reserve: u64,
-) -> Result<()> {
-    check_capacity(
-        model,
-        request.effective_max_output_tokens(model.max_output_tokens()),
-        estimate_request(request)?.saturating_add(reserve),
-    )
-}
-
 impl Thread {
-    pub(crate) fn dispatch_budget(&self, prompt: &str, cx: &App) -> Option<DispatchBudget> {
-        let model = self.model()?;
-        let output = LanguageModelRegistry::read_global(cx)
-            .model_override_for(&model.provider_id, &model.id)
-            .and_then(|settings| settings.max_output_tokens)
-            .or_else(|| model.max_output_tokens());
-        Some(DispatchBudget {
-            model: (model.provider_id(), model.id()),
-            input: model.max_input_tokens(),
-            total: model.max_total_tokens(),
-            output,
-            prompt: prompt.trim().to_owned(),
-        })
-    }
-
     pub(crate) fn take_dispatch_source(&mut self) -> Option<Rc<DispatchSource>> {
         self.dispatch.source.take()
     }
@@ -291,7 +207,7 @@ impl Thread {
         {
             return;
         }
-        let mut request = match snapshot {
+        let request = match snapshot {
             Some(request) => request,
             None => {
                 // Enabled during streaming. Rebuild only the history preceding this response.
@@ -315,7 +231,6 @@ impl Thread {
                         final_reply.push_str(text);
                     }
                 }
-                request.messages.push(assistant);
             }
         }
         self.dispatch.source = Some(Rc::new(DispatchSource {
@@ -363,42 +278,13 @@ impl Thread {
             })
     }
 
-    pub(crate) fn check_dispatch_handoff(&self, text: &str, cx: &App) -> Result<()> {
+    pub(crate) fn check_dispatch_instruction(&self, text: &str) -> Result<()> {
         ensure!(
             !self.is_dispatch() && !self.is_subagent(),
             "Expected a main thread"
         );
         ensure!(!text.trim().is_empty(), "Empty Dispatch Instruction");
-        let model = self.model().context("No main model configured")?;
-        let mut messages = self.messages.clone();
-        messages.push(Arc::new(Message::User(UserMessage {
-            id: ClientUserMessageId::new(),
-            author: UserMessageAuthor::Dispatcher(DispatcherMessageMeta {
-                dispatch_id: Uuid::new_v4().to_string(),
-                dispatch_session_id: acp_v2::SessionId::new(Uuid::new_v4().to_string()),
-                round: u32::MAX,
-            }),
-            content: Arc::from([UserMessageContent::Text(text.to_owned())]),
-        })));
-        // The user may have changed model, profile or tool settings while the
-        // Dispatch Agent was working. Rebuild the next request's system prefix.
-        let tools = self.enabled_tools(cx);
-        let names = tools.keys().cloned().collect();
-        let mut history = self.build_request_messages_until(names, 0, cx);
-        if !extend_handoff_history(&messages, &mut history, messages.len()) {
-            extend_request_history_until(&messages, &mut history, messages.len());
-        }
-        let mut required =
-            estimate(&history)?.saturating_add(estimate(&build_request_tools(&tools, cx))?);
-        if let Some(usage) = self.context_usage {
-            let measured = total_input_tokens(usage).saturating_add(usage.output_tokens);
-            required = required.max(measured.saturating_add(estimate(&history.last())?));
-        }
-        let output = self
-            .dispatch_budget("", cx)
-            .context("No main model configured")?
-            .output;
-        check_capacity(model, output, required)
+        Ok(())
     }
 
     pub(crate) fn set_dispatch_evidence(&mut self, evidence: String) {
@@ -699,28 +585,11 @@ impl Thread {
                 let request = thread.build_completion_request(intent, cx)?;
                 anyhow::Ok((model, provider, request))
             })??;
-            let count = futures::select_biased! {
-                _ = cancellation.changed().fuse() => return Ok(()),
-                result = provider.count_input_tokens(&model, request.clone(), cx).fuse() => result?,
-            };
             let number = this.update(cx, |thread, _| {
                 ensure!(
                     &thread.prompt_id == prompt_id && !*cancellation.borrow(),
                     "Dispatch cancelled"
                 );
-                let reserve = if thread.dispatch.requests == 0 {
-                    2048
-                } else {
-                    0
-                };
-                match count {
-                    Some(count) => check_capacity(
-                        &model,
-                        request.effective_max_output_tokens(model.max_output_tokens()),
-                        count.saturating_add(reserve),
-                    )?,
-                    None => check_request_capacity(&model, &request, reserve)?,
-                }
                 thread.current_request_token_usage = TokenUsage::default();
                 thread.dispatch.requests += 1;
                 thread.dispatch.model = Some((model.provider_id(), model.id()));

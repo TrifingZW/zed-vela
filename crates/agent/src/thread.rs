@@ -1,6 +1,6 @@
 mod dispatch;
 
-pub(crate) use dispatch::{DispatchBudget, DispatchPause, DispatchSource};
+pub(crate) use dispatch::{DispatchPause, DispatchSource};
 
 use crate::{
     ApplyCodeActionTool, AskUserTool, AutoDispatchSettings, CodeActionStore, ContextServerRegistry,
@@ -5444,11 +5444,6 @@ impl Thread {
             .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
         if self.is_dispatch() {
             self.dispatch.check_request(model, &request)?;
-        } else if self
-            .last_user_message()
-            .is_some_and(UserMessage::is_dispatcher)
-        {
-            dispatch::check_request_capacity(model, &request, 0)?;
         }
         Ok(request)
     }
@@ -8866,13 +8861,6 @@ mod tests {
             })
         });
         assert_eq!(source.final_reply(), " reply\n");
-        fake.queue_input_token_count(u64::MAX);
-        let over_budget = cx.update(|cx| {
-            let source = source.clone();
-            cx.spawn(async move |cx| source.generate_brief(cx).await)
-        });
-        assert!(over_budget.await.is_err());
-        assert!(fake.pending_completions().is_empty());
         let brief = cx.update(|cx| cx.spawn(async move |cx| source.generate_brief(cx).await));
         cx.run_until_parked();
         let request = fake.pending_completions().pop().expect("brief request");
@@ -8881,10 +8869,17 @@ mod tests {
         assert_eq!(request.max_output_tokens, original.max_output_tokens);
         assert_eq!(request.tools, original.tools);
         assert!(request.messages.starts_with(&original.messages));
-        assert_eq!(request.messages.len(), original.messages.len() + 2);
-        let reply = &request.messages[original.messages.len()];
-        assert_eq!(reply.role, Role::Assistant);
-        assert_eq!(reply.content, vec![MessageContent::Text(" reply\n".into())]);
+        assert_eq!(request.messages.len(), original.messages.len() + 1);
+        let prompt = &request.messages[original.messages.len()];
+        assert_eq!(prompt.role, Role::User);
+        assert!(prompt.string_contents().contains("Dispatch Brief"));
+        assert!(
+            !request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|content| matches!(content, MessageContent::Text(text) if text == " reply\n"))
+        );
         fake.send_last_text(&model, "facts");
         fake.send_last_event(
             &model,

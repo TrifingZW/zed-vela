@@ -40,12 +40,10 @@ pub(super) struct DispatchRuntime {
 }
 
 // Only a natural completion creates a target. A retry of the same message gets
-// a new card; Resume replaces just the attempt, never the card or the capacity
-// that paused it.
+// a new card; Resume replaces just the attempt, never the card.
 struct Target {
     card: DispatchOutcome,
     source: Option<Rc<DispatchSource>>,
-    paused_budget: Option<crate::thread::DispatchBudget>,
     pending_instruction: Option<String>,
 }
 
@@ -131,7 +129,7 @@ impl Target {
 }
 
 impl Session {
-    pub(super) fn can_resume_dispatch(&self, cx: &App) -> bool {
+    pub(super) fn can_resume_dispatch(&self) -> bool {
         let Some(target) = &self.dispatch.target else {
             return false;
         };
@@ -139,12 +137,6 @@ impl Session {
             && target.source.is_some()
             && target.card.can_resume_dispatch()
             && target.card.round == self.dispatch.state.round
-            && target.paused_budget.as_ref().is_none_or(|budget| {
-                self.thread
-                    .read(cx)
-                    .dispatch_budget(&self.dispatch.state.brief, cx)
-                    .is_some_and(|current| &current != budget)
-            })
     }
 
     fn save_dispatch_settings(&self, cx: &mut Context<NativeAgent>) {
@@ -181,8 +173,8 @@ impl Session {
         {
             self.dispatch.target = None;
         }
-        // Keep a budget-paused target so a subsequent settings change can unlock it.
-        self.dispatch.state.has_turn = self.can_resume_dispatch(cx);
+        // Keep a resumable target so a later Resume can retry it.
+        self.dispatch.state.has_turn = self.can_resume_dispatch();
         self.save_dispatch_settings(cx);
     }
 
@@ -237,7 +229,7 @@ impl NativeAgent {
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.dispatch.state.brief = brief;
             if !session.dispatch.state.busy {
-                session.dispatch.state.has_turn = session.can_resume_dispatch(cx);
+                session.dispatch.state.has_turn = session.can_resume_dispatch();
             }
             session.save_dispatch_settings(cx);
         }
@@ -348,23 +340,17 @@ impl NativeAgent {
             .as_ref()
             .context("Wait for a new completed main turn")?;
         ensure!(
-            !session.dispatch.state.busy
-                && target.card.dispatch_id == dispatch_id
-                && target.card.can_resume_dispatch(),
+            target.source.is_some(),
+            "No Dispatch Brief input. Wait for a new completed main turn."
+        );
+        ensure!(
+            session.can_resume_dispatch() && target.card.dispatch_id == dispatch_id,
             "Only the latest interrupted or failed dispatch can be resumed"
         );
         let main = target.check_main(session, cx)?;
         ensure!(
             !main.read(cx).is_compacting() && !main.read(cx).has_unsettled_submissions(),
             "Wait for the main conversation to settle"
-        );
-        ensure!(
-            target.source.is_some(),
-            "No Dispatch Brief input. Wait for a new completed main turn."
-        );
-        ensure!(
-            session.can_resume_dispatch(cx),
-            "Check the latest target and adjust the model budget or dispatch prompt before resuming"
         );
         let card = &target.card;
         let context = DispatchContext {
@@ -475,13 +461,11 @@ impl NativeAgent {
         runtime.target = Some(Target {
             card,
             source: source.clone(),
-            paused_budget: None,
             pending_instruction: None,
         });
         runtime.state.has_turn = true;
         runtime.state.busy = true;
         let prompt = dispatch_prompt(&runtime.state.brief).to_owned();
-        let budget = thread.read(cx).dispatch_budget(&runtime.state.brief, cx);
         runtime.task = Some(cx.spawn(async move |agent, cx| {
             let attempt = Attempt {
                 agent,
@@ -502,13 +486,9 @@ impl NativeAgent {
                             agent.cancel_active_dispatch(&attempt.parent, cx);
                             return;
                         }
-                        if let Some(pause) = error.downcast_ref::<DispatchPause>() {
+                        if error.is::<DispatchPause>() {
                             if let Some(target) = &mut session.dispatch.target {
-                                if pause.requires_new_turn() || budget.is_none() {
-                                    target.source = None;
-                                } else {
-                                    target.paused_budget = budget;
-                                }
+                                target.source = None;
                             }
                             session.pause_dispatch(format!("{error:#}"), false, cx);
                         } else {
@@ -616,17 +596,10 @@ impl Attempt {
     ) -> Result<()> {
         let source =
             source.context("No Dispatch Brief input. Wait for a new completed main turn.")?;
-        // The source is a frozen provider request. Changing the selected model
-        // cannot make that same brief fit on a later attempt.
-        let brief = source.generate_brief(cx).await.map_err(|error| {
-            if error.is::<crate::thread::DispatchPause>() {
-                crate::thread::DispatchPause::new_turn(format!(
-                    "Dispatch Brief: {error:#}. Adjust the budget and start a new main turn."
-                ))
-            } else {
-                error.context("Dispatch Brief failed")
-            }
-        })?;
+        let brief = source
+            .generate_brief(cx)
+            .await
+            .context("Dispatch Brief failed")?;
         let evidence = self.update(cx, |session, main, cx| {
             let target = session
                 .dispatch
@@ -760,7 +733,7 @@ impl Attempt {
                 .context("Missing Dispatch Instruction")?;
             let instruction = sources.handoff(instruction);
             parent
-                .check_dispatch_handoff(&instruction, cx)
+                .check_dispatch_instruction(&instruction)
                 .context("Dispatch Instruction preflight failed")?;
             card.status = DispatchOutcomeStatus::Dispatching;
             target.pending_instruction = Some(instruction.clone());
@@ -833,8 +806,8 @@ struct DispatchEvidence {
 }
 
 fn missing_authority() -> anyhow::Error {
-    DispatchPause::new_turn(
-        "Cannot establish the original developer instructions on this branch. Clarify the scope in a new main turn.".into(),
+    DispatchPause::new(
+        "Cannot establish the original developer instructions on this branch. Clarify the scope in a new main turn.",
     )
 }
 
@@ -1123,7 +1096,6 @@ mod tests {
         Target {
             card,
             source: None,
-            paused_budget: None,
             pending_instruction: None,
         }
     }

@@ -2604,7 +2604,7 @@ impl NativeAgentConnection {
         let agent = self.0.read(cx);
         let mut state = agent.auto_dispatch_state(session_id)?;
         if !state.busy {
-            state.has_turn = agent.sessions.get(session_id)?.can_resume_dispatch(cx);
+            state.has_turn = agent.sessions.get(session_id)?.can_resume_dispatch();
         }
         Some(state)
     }
@@ -2681,7 +2681,7 @@ impl NativeAgentConnection {
             }
             completion.await?.map_err(|error| {
                 // Shared completions use Arc. Keep the typed pause across this
-                // bridge so a budget stop isn't reported as a protocol failure.
+                // bridge so it isn't reported as a protocol failure.
                 if let Some(pause) = error.downcast_ref::<crate::thread::DispatchPause>() {
                     anyhow::Error::new(pause.clone())
                 } else {
@@ -5433,15 +5433,7 @@ mod internal_tests {
             assert_ne!(brief.thread_id, request.thread_id);
             assert_eq!(brief.prompt_cache_key, request.thread_id);
             assert!(brief.messages.starts_with(&request.messages));
-            assert_eq!(brief.messages.len(), request.messages.len() + 2);
-            assert_eq!(
-                brief
-                    .messages
-                    .get(request.messages.len())
-                    .expect("reply")
-                    .string_contents(),
-                reply
-            );
+            assert_eq!(brief.messages.len(), request.messages.len() + 1);
             let card = thread.read_with(cx, |thread, _| {
                 assert_eq!(thread.dispatch_outcomes().len(), round as usize);
                 thread.dispatch_outcomes().last().expect("new card").clone()
@@ -5543,54 +5535,6 @@ mod internal_tests {
             assert_eq!(message.author, author);
             assert_eq!(UserMessageAuthor::from_meta(message.meta.as_ref()), author);
         });
-    }
-
-    #[gpui::test]
-    async fn test_dispatch_frozen_brief_overflow_cannot_resume(cx: &mut TestAppContext) {
-        let fake = init_test(cx);
-        let (connection, agent, _project, main) = setup_native_agent_session(cx).await;
-        let id = main.read_with(cx, |main, _| main.session_id().clone());
-        let model = fake.model("fake");
-        let thread = cx.update(|cx| native_thread_for_session(&agent, &id, cx));
-        thread.update(cx, |thread, cx| {
-            thread.set_title("Main".into(), cx);
-            thread.set_model(model.clone(), cx);
-        });
-        agent
-            .update(cx, |agent, cx| agent.toggle_auto_dispatch(&id, cx))
-            .expect("enable");
-        main.update(cx, |main, cx| main.send(vec!["task".into()], cx))
-            .await
-            .expect("receipt")
-            .expect("accepted");
-        cx.run_until_parked();
-        fake.queue_input_token_count(u64::MAX);
-        fake.send_last_text(&model, "done");
-        fake.send_last_event(
-            &model,
-            LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
-        );
-        fake.end_last(&model);
-        cx.run_until_parked();
-        let card = thread.read_with(cx, |thread, _| {
-            thread
-                .dispatch_outcomes()
-                .last()
-                .expect("paused card")
-                .clone()
-        });
-        assert_eq!(card.status, DispatchOutcomeStatus::Paused);
-        assert!(!card.failed && card.decision.is_none());
-        let state = cx
-            .update(|cx| connection.auto_dispatch_state(&id, cx))
-            .expect("state");
-        assert!(!state.has_turn && !state.busy);
-        agent
-            .update(cx, |agent, cx| {
-                agent.resume_dispatch(&id, &card.dispatch_id, cx)
-            })
-            .expect_err("a frozen request cannot be retried unchanged");
-        assert!(fake.pending_completions().is_empty());
     }
 
     #[gpui::test]

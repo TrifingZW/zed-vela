@@ -614,7 +614,7 @@ impl ConfigureSkillsDialog {
         let project = self.project.clone();
         let fs = self.fs.clone();
         let directory_path = skill.directory_path.clone();
-        let skill_file_path = skill.skill_file_path.clone();
+        let skill_file_path = skill.skill_file_path;
         cx.spawn(async move |this, cx| {
             let content = match location {
                 SkillLocation::BuiltIn => return,
@@ -673,7 +673,7 @@ impl ConfigureSkillsDialog {
 
         let project = self.project.clone();
         let fs = self.fs.clone();
-        let name = skill.name.clone();
+        let name = skill.name;
         cx.spawn_in(window, async move |this, cx| {
             let result = match location {
                 SkillLocation::BuiltIn => Ok(()),
@@ -899,7 +899,6 @@ impl ConfigureSkillsDialog {
             .gap_1()
             .when(!built_in, |this| {
                 let skill = skill.clone();
-                let location = location;
                 this.child(
                     IconButton::new(
                         SharedString::from(format!("share-{}", skill.directory_path.display())),
@@ -918,7 +917,6 @@ impl ConfigureSkillsDialog {
             })
             .when(!built_in, |this| {
                 let skill = skill.clone();
-                let location = location;
                 this.child(
                     IconButton::new(
                         SharedString::from(format!("delete-{}", skill.directory_path.display())),

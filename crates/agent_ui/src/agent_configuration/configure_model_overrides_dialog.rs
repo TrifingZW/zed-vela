@@ -488,7 +488,7 @@ impl ConfigureModelOverridesDialog {
             listed.insert(model.id.clone());
             rows.push(ModelRow {
                 key: (provider_id.clone(), model.id.clone()),
-                model_name: model.name().0.clone(),
+                model_name: model.name().0,
                 model_id: model.id.0.clone(),
                 defaults: (
                     Some(model.max_token_count),

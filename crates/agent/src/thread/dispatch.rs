@@ -447,25 +447,36 @@ fn authority(messages: &[Arc<Message>]) -> String {
 
 // Use the same retention boundary as ordinary summary history. Replace a partially
 // retained developer message rather than repeating its leading fragment as authority.
+// A compaction can also land after the Dispatch Instruction while the main agent
+// runs tools; the instruction is then carried by the retention window, so the
+// restored developer authority must be attached to that instruction wherever it
+// ends up in the rebuilt history.
 pub(super) fn extend_handoff_history(
     messages: &[Arc<Message>],
     output: &mut Vec<LanguageModelRequestMessage>,
     end: usize,
 ) -> bool {
-    let Some(boundary) = latest_compaction_message_ix_before(messages, end) else {
-        return false;
-    };
+    let end = end.min(messages.len());
     let Some(dispatch_index) = messages[..end]
         .iter()
         .rposition(|message| matches!(message.as_ref(), Message::User(_)))
     else {
         return false;
     };
-    if dispatch_index <= boundary
-        || !matches!(messages[dispatch_index].as_ref(), Message::User(user) if user.is_dispatcher())
-    {
+    let Some(dispatch_message) = messages.get(dispatch_index) else {
         return false;
-    }
+    };
+    let Message::User(dispatch_user) = dispatch_message.as_ref() else {
+        return false;
+    };
+    let UserMessageAuthor::Dispatcher(dispatch_meta) = &dispatch_user.author else {
+        return false;
+    };
+    // Without a compaction the ordinary history already contains the instruction
+    // and every developer message, so there is nothing to restore.
+    let Some(boundary) = latest_compaction_message_ix_before(messages, end) else {
+        return false;
+    };
     let mut missing_end = boundary;
     if matches!(
         messages[boundary].as_ref(),
@@ -494,17 +505,38 @@ pub(super) fn extend_handoff_history(
         }
         output.extend(retained.into_iter().skip(usize::from(partial)));
     }
+    output.extend(
+        messages[boundary..end]
+            .iter()
+            .flat_map(|message| message.to_request()),
+    );
     let missing = authority(&messages[..missing_end]);
-    for message in &messages[boundary..end] {
-        output.extend(message.to_request());
-        if Arc::ptr_eq(message, &messages[dispatch_index])
-            && !missing.is_empty()
-            && let Some(instruction) = output.last_mut()
-        {
-            instruction.content.push(MessageContent::Text(format!(
-                "Original developer messages missing after compaction (JSON lines, chronological; later corrections take precedence):\n{missing}"
-            )));
-        }
+    if missing.is_empty() {
+        return true;
+    }
+    let supplement = format!(
+        "Original developer messages missing after compaction (JSON lines, chronological; later corrections take precedence):\n{missing}"
+    );
+    // Match the instruction by its own attribution tag so a history that holds
+    // several dispatch rounds only receives the authority for this one.
+    let instruction_tag = format!(
+        "<dispatcher_instruction round=\"{}\" dispatch_session=\"{}\">",
+        dispatch_meta.round, dispatch_meta.dispatch_session_id
+    );
+    let instruction_ix = output.iter().rposition(|message| {
+        message.role == Role::User
+            && message.content.iter().any(|content| {
+                matches!(content, MessageContent::Text(text) if text.starts_with(&instruction_tag))
+            })
+    });
+    if let Some(instruction) = instruction_ix.and_then(|index| output.get_mut(index)) {
+        instruction.content.push(MessageContent::Text(supplement));
+    } else if let Some(mut instruction) = messages
+        .get(dispatch_index)
+        .and_then(|message| message.to_request().into_iter().next())
+    {
+        instruction.content.push(MessageContent::Text(supplement));
+        output.push(instruction);
     }
     true
 }

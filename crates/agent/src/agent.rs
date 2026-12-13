@@ -2752,6 +2752,14 @@ impl NativeAgentConnection {
     ) -> (Task<Result<acp_v2::PromptResponse>>, NativeCompletion) {
         let (completion_sender, completion_receiver) = oneshot::channel();
         let completion = completion_receiver.shared();
+        // Reject unsupported content before reserving developer priority: an
+        // invalid submission must not cancel the dispatch attempt it would
+        // otherwise preempt.
+        if let Some(content) = &content
+            && let Err(error) = acp_thread::AgentConnection::validate_prompt_content(self, content)
+        {
+            return (Task::ready(Err(error)), completion);
+        }
         // Reserve priority synchronously, including for retries. The previous turn
         // can finish before this receipt gets its first poll.
         let pending_developer = if author.is_dispatcher() {
@@ -2767,11 +2775,6 @@ impl NativeAgentConnection {
                 Some(pending)
             })
         };
-        if let Some(content) = &content
-            && let Err(error) = acp_thread::AgentConnection::validate_prompt_content(self, content)
-        {
-            return (Task::ready(Err(error)), completion);
-        }
 
         // Subscribe before spawning so cancellation also fences receipts that
         // have not yet been polled. A later submission gets a fresh subscription.

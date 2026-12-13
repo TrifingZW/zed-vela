@@ -16,6 +16,16 @@ use uuid::Uuid;
 
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const DEFAULT_PROMPT: &str = include_str!("prompts/default_dispatch_prompt.txt");
+
+/// The prompt shown as the dispatch session's first user message. A blank
+/// custom brief falls back to the bundled prompt, and both paths are trimmed
+/// so the bubble never renders a trailing blank line.
+fn dispatch_prompt(brief: &str) -> &str {
+    match brief.trim() {
+        "" => DEFAULT_PROMPT.trim(),
+        prompt => prompt,
+    }
+}
 const ANSWER_SCOPE: &str = "Original Dispatch Agent questions and developer answers (JSON lines). Each answer applies only to its source question and step. Prior steps and earlier tasks are historical constraints only, never permission to act again. Preserve restrictions; never reuse one-time approval or infer general or tool permissions.";
 // Appendices produced by the replaced automatic review feature carried a shorter
 // scope line. Keep accepting them so saved threads can still hand off.
@@ -470,11 +480,7 @@ impl NativeAgent {
         });
         runtime.state.has_turn = true;
         runtime.state.busy = true;
-        let prompt = match runtime.state.brief.trim() {
-            "" => DEFAULT_PROMPT,
-            prompt => prompt,
-        }
-        .to_owned();
+        let prompt = dispatch_prompt(&runtime.state.brief).to_owned();
         let budget = thread.read(cx).dispatch_budget(&runtime.state.brief, cx);
         runtime.task = Some(cx.spawn(async move |agent, cx| {
             let attempt = Attempt {
@@ -1120,6 +1126,15 @@ mod tests {
             paused_budget: None,
             pending_instruction: None,
         }
+    }
+
+    #[test]
+    fn dispatch_prompt_trims_the_default_and_custom_text() {
+        let default = dispatch_prompt(" \n\t");
+        assert_eq!(default, DEFAULT_PROMPT.trim());
+        assert!(!default.is_empty());
+        assert!(!default.ends_with('\n'));
+        assert_eq!(dispatch_prompt("  custom rules \n"), "custom rules");
     }
 
     #[test]

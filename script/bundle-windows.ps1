@@ -3,7 +3,8 @@ Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
-    [Parameter()][string]$Name
+    [Parameter()][string]$Name,
+    [Parameter()][Alias('s')][switch]$SkipRemoteServer
 )
 
 . "$PSScriptRoot/lib/workspace.ps1"
@@ -78,6 +79,7 @@ if ($Help) {
     Write-Output "Options:"
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
     Write-Output "  -Install, -i      Run the installer after building."
+    Write-Output "  -SkipRemoteServer, -s Skip building the remote server archive."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
@@ -454,7 +456,10 @@ CheckEnvironmentVariables
 PrepareForBundle
 GenerateLicenses
 BuildZedAndItsFriends
-BuildRemoteServer
+# Zed Vela: a local desktop bundle does not need the SSH remote server.
+if (-not $SkipRemoteServer) {
+    BuildRemoteServer
+}
 MakeAppx
 SignZedAndItsFriends
 ZipZedAndItsFriendsDebug

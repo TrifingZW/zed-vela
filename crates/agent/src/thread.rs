@@ -2080,60 +2080,87 @@ impl Thread {
                 outcome.is_final()
                     && !outcome.failed
                     && outcome.decision == Some(DispatchDecision::Continue)
-                    && outcome.next_prompt.is_some()
             })
-            .map(|outcome| {
-                (
+            .filter_map(|outcome| {
+                Some((
                     outcome.user_message_id.clone(),
-                    outcome.next_prompt.clone().unwrap_or_default(),
+                    outcome.next_prompt.clone()?,
                     DispatcherMessageMeta {
                         dispatch_id: outcome.dispatch_id.clone(),
                         dispatch_session_id: outcome.dispatch_session_id.clone(),
                         round: outcome.round,
                     },
-                )
+                ))
             })
             .collect::<Vec<_>>();
+        if dispatcher_instructions.is_empty() {
+            return;
+        }
 
-        for (dispatched_user_message_id, next_prompt, dispatcher_meta) in dispatcher_instructions {
-            let Some(dispatched_ix) = self.messages.iter().position(|message| {
-                matches!(&**message, Message::User(message) if message.id == dispatched_user_message_id)
+        // Every store of the same transcript must be repaired together. Native
+        // requests read `messages`, while a restore or branch switch replays the
+        // archived and tree copies; leaving one unrepaired makes the two
+        // histories disagree on the instruction's author.
+        Self::repair_dispatcher_messages(&mut self.messages, &dispatcher_instructions);
+        for messages in self.archived_branch_messages.values_mut() {
+            Self::repair_dispatcher_messages(messages, &dispatcher_instructions);
+        }
+        if let Some(tree) = self.restored_conversation_tree.as_mut() {
+            for branch in &mut tree.branches {
+                Self::repair_dispatcher_messages(&mut branch.messages, &dispatcher_instructions);
+            }
+        }
+    }
+
+    /// Rewrites the user message that follows `dispatched_user_message_id` and
+    /// repeats the stored instruction text. Only that exact legacy shape is
+    /// rewritten so a developer message is never relabelled by guesswork.
+    fn repair_dispatcher_messages(
+        messages: &mut [Arc<Message>],
+        instructions: &[(ClientUserMessageId, String, DispatcherMessageMeta)],
+    ) {
+        for (dispatched_user_message_id, next_prompt, dispatcher_meta) in instructions {
+            let Some(dispatched_ix) = messages.iter().position(|message| {
+                matches!(&**message, Message::User(message) if message.id == *dispatched_user_message_id)
             }) else {
                 continue;
             };
-            let Some(message_ix) = self
-                .messages
+            let Some((message_ix, user)) = messages
                 .iter()
                 .enumerate()
                 .skip(dispatched_ix + 1)
-                .filter(|(_, message)| matches!(&***message, Message::User(_)))
-                .take(1)
-                .find_map(|(message_ix, message)| {
-                    let Message::User(message) = &**message else {
-                        return None;
-                    };
-                    if message.author != UserMessageAuthor::Developer {
-                        return None;
-                    }
-                    let text = message
-                        .content
-                        .iter()
-                        .filter_map(|content| match content {
-                            UserMessageContent::Text(text) => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<String>();
-                    (text == next_prompt).then_some(message_ix)
+                .find_map(|(index, message)| match message.as_ref() {
+                    Message::User(user) => Some((index, user)),
+                    _ => None,
                 })
             else {
                 continue;
             };
-            let Message::User(message) = &*self.messages[message_ix] else {
+            if user.author != UserMessageAuthor::Developer {
+                continue;
+            }
+            let text = user
+                .content
+                .iter()
+                .filter_map(|content| match content {
+                    UserMessageContent::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            if text.as_str() != next_prompt.as_str() {
+                continue;
+            }
+            let Some(slot) = messages.get_mut(message_ix) else {
                 continue;
             };
-            let mut message = message.clone();
-            message.author = UserMessageAuthor::Dispatcher(dispatcher_meta);
-            self.messages[message_ix] = Arc::new(Message::User(message));
+            let mut message = {
+                let Message::User(message) = slot.as_ref() else {
+                    continue;
+                };
+                message.clone()
+            };
+            message.author = UserMessageAuthor::Dispatcher(dispatcher_meta.clone());
+            *slot = Arc::new(Message::User(message));
         }
     }
 

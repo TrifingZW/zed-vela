@@ -105,7 +105,7 @@ const TOKEN_THRESHOLD: u64 = 250;
 
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
-mod auto_review_ui;
+mod auto_dispatch_ui;
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
@@ -977,14 +977,14 @@ impl ConversationView {
         cx.notify();
     }
 
-    pub(super) fn open_review_session(
+    pub(super) fn open_dispatch_session(
         &mut self,
-        review_session_id: acp_v2::SessionId,
+        dispatch_session_id: acp_v2::SessionId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.thread_view(&review_session_id).is_some() {
-            self.navigate_to_thread(review_session_id, window, cx);
+        if self.thread_view(&dispatch_session_id).is_some() {
+            self.navigate_to_thread(dispatch_session_id, window, cx);
             return;
         }
         let Some(connected) = self.as_connected() else {
@@ -993,10 +993,10 @@ impl ConversationView {
         let connection = connected.connection.clone();
         let work_dirs = self.project.read(cx).default_path_list(cx);
         let load = connection.load_session(
-            review_session_id.clone(),
+            dispatch_session_id.clone(),
             self.project.clone(),
             work_dirs,
-            Some("Review".into()),
+            Some("Dispatch session".into()),
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -1011,15 +1011,15 @@ impl ConversationView {
                 });
                 if !this
                     .as_connected()
-                    .is_some_and(|connected| connected.threads.contains_key(&review_session_id))
+                    .is_some_and(|connected| connected.threads.contains_key(&dispatch_session_id))
                 {
                     let view =
                         this.new_thread_view(thread.clone(), conversation, false, None, window, cx);
                     if let Some(connected) = this.as_connected_mut() {
-                        connected.threads.insert(review_session_id.clone(), view);
+                        connected.threads.insert(dispatch_session_id.clone(), view);
                     }
                 }
-                this.navigate_to_thread(review_session_id.clone(), window, cx);
+                this.navigate_to_thread(dispatch_session_id.clone(), window, cx);
             })?;
             anyhow::Ok(())
         })
@@ -5948,6 +5948,10 @@ pub(crate) mod tests {
 
             background_thread.read_with(cx, |view, cx| {
                 assert_eq!(view.message_queue.len(), remaining);
+                assert_eq!(
+                    view.thread.read(cx).has_queued_developer_input(),
+                    remaining > 0
+                );
                 assert_eq!(view.thread.read(cx).status(), ThreadStatus::Generating);
             });
             foreground_editor.update_in(cx, |editor, window, cx| {
@@ -5985,9 +5989,13 @@ pub(crate) mod tests {
                     view.send(window, cx);
                 }
                 assert!(view.message_queue.is_empty());
+                assert!(view.thread.read(cx).has_queued_developer_input());
                 assert!(view.message_editor.focus_handle(cx).is_focused(window));
             });
             cx.run_until_parked();
+            thread_view.read_with(cx, |view, cx| {
+                assert!(!view.thread.read(cx).has_queued_developer_input());
+            });
             message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
                 assert!(editor.focus_handle(cx).is_focused(window));
             });
@@ -6026,7 +6034,8 @@ pub(crate) mod tests {
 
         // Default: steering is off, so the message waits for end-of-generation
         // rather than interrupting the agent at the next boundary.
-        active_thread(&conversation_view, cx).read_with(cx, |thread, _cx| {
+        active_thread(&conversation_view, cx).read_with(cx, |thread, cx| {
+            assert!(thread.thread.read(cx).has_queued_developer_input());
             assert!(
                 !thread.message_queue.front_wants_steer(),
                 "steering should default off"
@@ -6055,8 +6064,90 @@ pub(crate) mod tests {
             ))];
             view.sync_queue_flag_to_native_thread(cx);
             assert!(view.message_queue.front_wants_steer());
+            assert!(view.thread.read(cx).has_queued_developer_input());
         });
         assert!(!native_thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
+        active_thread(&conversation_view, cx).update(cx, |view, cx| {
+            let removed = view.remove_from_queue(id, cx);
+            assert!(removed.is_some());
+            assert!(!view.thread.read(cx).has_queued_developer_input());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_queued_input_priority_during_cancel_and_handoff(cx: &mut TestAppContext) {
+        init_test(cx);
+        for stop in [true, false] {
+            let connection = StubAgentConnection::new().with_receipt_submissions(true);
+            let (conversation, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            let view = active_thread(&conversation, cx);
+            let thread = view.read_with(cx, |view, _| view.thread.clone());
+            thread.update(cx, |thread, cx| {
+                thread
+                    .update_session_state(
+                        acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                        cx,
+                    )
+                    .expect("running");
+            });
+            view.update_in(cx, |view, window, cx| {
+                view.add_to_queue(vec!["follow-up".into()], vec![], window, cx);
+                let id = view.message_queue.first_id().expect("queued follow-up");
+                view.send_queued_message_now(id, window, cx);
+                assert!(view.message_queue.is_empty());
+            });
+            cx.run_until_parked();
+            assert!(connection.take_receipt_prompt().is_none());
+            assert!(thread.read_with(cx, |thread, _| thread.has_queued_developer_input()));
+
+            if stop {
+                view.update(cx, |view, cx| view.cancel_generation(cx));
+                assert!(!thread.read_with(cx, |thread, _| thread.has_queued_developer_input()));
+            }
+            let receipt = connection.defer_next_receipt_response();
+            thread.update(cx, |thread, cx| {
+                thread
+                    .update_session_state(
+                        acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
+                        cx,
+                    )
+                    .expect("previous turn ended");
+            });
+            cx.run_until_parked();
+            assert!(!thread.read_with(cx, |thread, _| thread.has_queued_developer_input()));
+            if stop {
+                assert!(connection.take_receipt_prompt().is_none());
+            } else {
+                assert_eq!(
+                    connection.take_receipt_prompt(),
+                    Some(vec!["follow-up".into()])
+                );
+                assert!(thread.read_with(cx, |thread, _| thread.has_unsettled_submissions()));
+                receipt
+                    .send(Ok(acp_v2::PromptResponse::new("follow-up")))
+                    .expect("submission awaiting receipt");
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_releasing_view_drops_its_queue_priority_and_steering(cx: &mut TestAppContext) {
+        let (conversation, native, _, cx) = setup_native_thread(cx).await;
+        let thread = active_thread(&conversation, cx).update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["queued".into()], vec![], window, cx);
+            let id = view.message_queue.first_id().expect("queued message");
+            view.message_queue.toggle_steer(id);
+            view.sync_queue_flag_to_native_thread(cx);
+            view.thread.clone()
+        });
+        assert!(thread.read_with(cx, |thread, _| thread.has_queued_developer_input()));
+        assert!(native.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
+        drop(conversation);
+        release_dropped_entities(cx);
+        assert!(!thread.read_with(cx, |thread, _| thread.has_queued_developer_input()));
+        assert!(!native.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
     }
 
     #[gpui::test]
@@ -7115,6 +7206,11 @@ pub(crate) mod tests {
                     !view.send_queued_message_after_generation_stopped(false, window, cx),
                     "failed stop leaves queue paused"
                 );
+                assert!(view.thread.read(cx).has_queued_developer_input());
+                for (id, _) in queued {
+                    view.remove_from_queue(id, cx);
+                }
+                assert!(!view.thread.read(cx).has_queued_developer_input());
             });
         }
     }

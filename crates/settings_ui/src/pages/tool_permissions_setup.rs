@@ -1407,9 +1407,9 @@ mod tests {
             // Interactive prompt: always asks the user via prompt_for_decision,
             // so it has no settings-driven permission rules.
             "ask_user",
-            // Terminal verdict for a review session; it has no user-configurable
+            // Terminal decision for a dispatch session; it has no user-configurable
             // permission rule and cannot be exposed to ordinary coding profiles.
-            "submit_review",
+            "submit_dispatch",
             "diagnostics",
             "find_path",
             "find_references",

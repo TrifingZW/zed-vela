@@ -1,5 +1,5 @@
-mod auto_review;
-mod auto_review_runtime;
+mod auto_dispatch;
+mod auto_dispatch_runtime;
 mod db;
 mod global_skills;
 mod legacy_thread;
@@ -15,8 +15,8 @@ mod thread_store;
 mod tool_permissions;
 mod tools;
 
-pub use auto_review::*;
-use auto_review_runtime::ReviewRuntime;
+pub use auto_dispatch::*;
+use auto_dispatch_runtime::DispatchRuntime;
 use context_server::ContextServerId;
 pub use db::*;
 pub use global_skills::*;
@@ -237,7 +237,9 @@ struct Session {
     /// The ACP thread that handles protocol communication
     acp_thread: WeakEntity<acp_thread::AcpThread>,
     execution: Option<NativeExecution>,
-    review: ReviewRuntime,
+    dispatch: DispatchRuntime,
+    // Each developer receipt owns a clone until acceptance, cancellation or drop.
+    pending_developer_submissions: Rc<()>,
     pending_cancellation: watch::Sender<()>,
     project_id: EntityId,
     /// Latest snapshot to persist. Overwritten in place on every save request;
@@ -389,6 +391,39 @@ impl NativeRetryAction {
 }
 
 impl Session {
+    fn has_pending_developer_submission(&self) -> bool {
+        Rc::strong_count(&self.pending_developer_submissions) > 1
+    }
+
+    fn developer_input_pending(&self, conversation: &AcpThread, cx: &App) -> bool {
+        self.has_pending_developer_submission()
+            || conversation.has_queued_developer_input()
+            || self.thread.read(cx).end_turn_at_next_boundary()
+    }
+
+    fn ensure_dispatch_idle(&self, cx: &App) -> Result<()> {
+        let main = self.acp_thread.upgrade().context("Main session closed")?;
+        let thread = self.thread.read(cx);
+        anyhow::ensure!(
+            !self.developer_input_pending(main.read(cx), cx),
+            "A developer submission is pending"
+        );
+        anyhow::ensure!(
+            !thread.is_dispatch() && !thread.is_subagent(),
+            "Dispatch Instructions require a main session"
+        );
+        // A receipt-only caller need not poll completion. `peek` alone would
+        // then treat a finished driver as running indefinitely.
+        anyhow::ensure!(
+            thread.is_turn_complete()
+                && self.execution.as_ref().is_none_or(|execution| {
+                    execution.completion.clone().now_or_never().is_some()
+                }),
+            "The main session is still running"
+        );
+        Ok(())
+    }
+
     fn draft_prompt(&self, cx: &App) -> Option<Vec<acp_v2::ContentBlock>> {
         match self.acp_thread.upgrade() {
             Some(acp_thread) => acp_thread.read(cx).draft_prompt().map(Vec::from),
@@ -881,10 +916,10 @@ impl NativeAgent {
         let parent_session_id = thread.parent_thread_id();
         let title = thread.title();
         let is_subagent = thread.is_subagent();
-        let is_review = thread.is_review();
-        let auto_review_settings = thread.auto_review_settings().clone();
-        let initial_review_round = thread
-            .review_outcomes()
+        let is_dispatch = thread.is_dispatch();
+        let auto_dispatch_settings = thread.auto_dispatch_settings().clone();
+        let initial_dispatch_round = thread
+            .dispatch_outcomes()
             .iter()
             .map(|outcome| outcome.round)
             .max()
@@ -919,7 +954,7 @@ impl NativeAgent {
                 });
             }
             acp_thread.set_draft_prompt(draft_prompt, cx);
-            acp_thread.set_review_session(is_review);
+            acp_thread.set_dispatch_session(is_dispatch);
             acp_thread.set_ui_scroll_position(scroll_position);
             acp_thread.update_token_usage(token_usage, cx);
             acp_thread
@@ -949,8 +984,8 @@ impl NativeAgent {
                 skills_resolver_for_project(weak.clone(), project_id),
                 skill_body_resolver_for_project(project.clone(), self.fs.clone()),
             ));
-            if is_review {
-                thread.add_tool(crate::SubmitReviewTool);
+            if is_dispatch {
+                thread.add_tool(crate::SubmitDispatchTool);
             }
         });
 
@@ -960,7 +995,9 @@ impl NativeAgent {
             cx.subscribe(
                 &thread_handle,
                 |this, thread, _: &crate::thread::CancellationRequested, cx| {
-                    this.cancel_session(thread.read(cx).id());
+                    let session_id = thread.read(cx).id().clone();
+                    this.cancel_active_dispatch(&session_id, cx);
+                    this.cancel_session(&session_id);
                 },
             ),
             cx.observe(&thread_handle, move |this, thread, cx| {
@@ -981,7 +1018,7 @@ impl NativeAgent {
                             };
                             if should_reset {
                                 let session_id = acp_thread.read(cx).session_id().clone();
-                                this.reset_auto_review(&session_id, cx);
+                                this.reset_auto_dispatch(&session_id, cx);
                             }
                             // Mirror the tree structure into the native thread, so a
                             // save after the ACP thread was released still persists
@@ -1029,7 +1066,7 @@ impl NativeAgent {
                             };
                             if should_reset {
                                 let session_id = acp_thread.read(cx).session_id().clone();
-                                this.reset_auto_review(&session_id, cx);
+                                this.reset_auto_dispatch(&session_id, cx);
                             }
                             acp_thread.update(cx, |thread, cx| thread.sync_local_action_state(cx));
                         }
@@ -1067,8 +1104,9 @@ impl NativeAgent {
             }
         });
 
-        let mut review = ReviewRuntime::from_settings(auto_review_settings);
-        review.state.round = initial_review_round;
+        // Restore card numbering, not the previous run's live attempt.
+        let mut dispatch = DispatchRuntime::from_settings(auto_dispatch_settings);
+        dispatch.state.round = initial_dispatch_round;
 
         self.sessions.insert(
             session_id,
@@ -1076,7 +1114,8 @@ impl NativeAgent {
                 thread: thread_handle,
                 acp_thread: acp_thread.downgrade(),
                 execution: None,
-                review,
+                dispatch,
+                pending_developer_submissions: Rc::new(()),
                 pending_cancellation: watch::channel(()).0,
                 project_id,
                 pending_save,
@@ -2092,10 +2131,9 @@ impl NativeAgent {
             return;
         }
 
-        session
-            .thread
-            .update(cx, |thread, cx| thread.cancel(cx))
-            .detach();
+        let thread = session.thread.clone();
+        self.cancel_active_dispatch(session_id, cx);
+        thread.update(cx, |thread, cx| thread.cancel(cx)).detach();
         self.enqueue_save(session_id, draft_prompt, cx);
         let Some(session) = self.sessions.remove(session_id) else {
             return;
@@ -2558,12 +2596,17 @@ impl NativeAgent {
 pub struct NativeAgentConnection(pub Entity<NativeAgent>);
 
 impl NativeAgentConnection {
-    pub fn auto_review_state(
+    pub fn auto_dispatch_state(
         &self,
         session_id: &acp_v2::SessionId,
         cx: &App,
-    ) -> Option<AutoReviewState> {
-        self.0.read(cx).auto_review_state(session_id)
+    ) -> Option<AutoDispatchState> {
+        let agent = self.0.read(cx);
+        let mut state = agent.auto_dispatch_state(session_id)?;
+        if !state.busy {
+            state.has_turn = agent.sessions.get(session_id)?.can_resume_dispatch(cx);
+        }
+        Some(state)
     }
 
     pub fn thread(&self, session_id: &acp_v2::SessionId, cx: &App) -> Option<Entity<Thread>> {
@@ -2636,15 +2679,23 @@ impl NativeAgentConnection {
             if submission.await?.is_none() {
                 return Ok(acp_v2::StopReason::Cancelled);
             }
-            completion.await?.map_err(|error| anyhow!("{error:#}"))
+            completion.await?.map_err(|error| {
+                // Shared completions use Arc. Keep the typed pause across this
+                // bridge so a budget stop isn't reported as a protocol failure.
+                if let Some(pause) = error.downcast_ref::<crate::thread::DispatchPause>() {
+                    anyhow::Error::new(pause.clone())
+                } else {
+                    anyhow!("{error:#}")
+                }
+            })
         })
     }
 
-    pub fn send_reviewer_prompt_and_wait(
+    pub fn send_dispatcher_prompt_and_wait(
         &self,
         thread: Entity<AcpThread>,
         content: Vec<acp_v2::ContentBlock>,
-        meta: crate::ReviewerMessageMeta,
+        meta: crate::DispatcherMessageMeta,
         cx: &mut App,
     ) -> Task<Result<acp_v2::StopReason>> {
         let session_id = thread.read(cx).session_id().clone();
@@ -2653,21 +2704,24 @@ impl NativeAgentConnection {
             Err(error) => return Task::ready(Err(error.into())),
         };
         let acp_meta = Some(acp_v2::Meta::from_iter([(
-            crate::auto_review::REVIEW_MESSAGE_META_KEY.into(),
+            DISPATCH_MESSAGE_META_KEY.into(),
             meta_value,
         )]));
         let (receipt, completion) = self.submit_native_inner(
             session_id,
-            Some(content.clone()),
-            crate::UserMessageAuthor::Reviewer(meta),
+            Some(content),
+            crate::UserMessageAuthor::Dispatcher(meta),
             acp_meta,
             cx,
         );
-        let submission =
-            thread.update(cx, |thread, cx| thread.submit_receipt(content, receipt, cx));
+        // The attempt owns this receipt. Registering it as composer input would
+        // let a rejected instruction be restored and sent as a developer prompt.
         cx.spawn(async move |_cx| {
-            if submission.await?.is_none() {
-                return Ok(acp_v2::StopReason::Cancelled);
+            if let Err(error) = receipt.await {
+                if error.is::<acp_thread::SubmissionCancelled>() {
+                    return Ok(acp_v2::StopReason::Cancelled);
+                }
+                return Err(error);
             }
             completion.await?.map_err(|error| anyhow!("{error:#}"))
         })
@@ -2698,18 +2752,21 @@ impl NativeAgentConnection {
     ) -> (Task<Result<acp_v2::PromptResponse>>, NativeCompletion) {
         let (completion_sender, completion_receiver) = oneshot::channel();
         let completion = completion_receiver.shared();
-        if matches!(author, crate::UserMessageAuthor::Developer)
-            && self
-                .0
-                .read(cx)
-                .sessions
-                .get(&session_id)
-                .is_some_and(|session| !session.thread.read(cx).is_review())
-        {
+        // Reserve priority synchronously, including for retries. The previous turn
+        // can finish before this receipt gets its first poll.
+        let pending_developer = if author.is_dispatcher() {
+            None
+        } else {
             self.0.update(cx, |agent, cx| {
-                agent.cancel_active_review(&session_id, cx);
-            });
-        }
+                let session = agent.sessions.get(&session_id)?;
+                if session.thread.read(cx).is_dispatch() {
+                    return None;
+                }
+                let pending = session.pending_developer_submissions.clone();
+                agent.cancel_active_dispatch(&session_id, cx);
+                Some(pending)
+            })
+        };
         if let Some(content) = &content
             && let Err(error) = acp_thread::AgentConnection::validate_prompt_content(self, content)
         {
@@ -2730,10 +2787,11 @@ impl NativeAgentConnection {
         let agent = self.0.downgrade();
         let driver_completion = completion.clone();
         let receipt = cx.spawn(async move |cx| {
+            let _pending_developer = pending_developer;
             let acceptance = async move {
-                // Recheck after each wait: another queued submission may have accepted
-                // a successor while this one was waiting for the previous driver.
-                loop {
+                // Only developer follow-ups may interrupt. Recheck after each wait:
+                // another queued submission may already have accepted a successor.
+                while !author.is_dispatcher() {
                     let previous = agent.update(cx, |agent, _cx| -> Result<_> {
                         let session = agent
                             .sessions
@@ -2767,11 +2825,14 @@ impl NativeAgentConnection {
 
                 cx.update(|cx| -> Result<_> {
                     let (acp_thread, thread, previous_execution) =
-                        agent.read_with(cx, |agent, _cx| {
+                        agent.read_with(cx, |agent, cx| {
                             let session = agent
                                 .sessions
                                 .get(&session_id)
                                 .context("Session not found")?;
+                            if author.is_dispatcher() {
+                                session.ensure_dispatch_idle(cx)?;
+                            }
                             Ok::<_, anyhow::Error>((
                                 session
                                     .acp_thread
@@ -2783,18 +2844,48 @@ impl NativeAgentConnection {
                                 }),
                             ))
                         })??;
+                    if let crate::UserMessageAuthor::Dispatcher(meta) = &author {
+                        let acp = acp_thread.read(cx);
+                        anyhow::ensure!(
+                            !acp.is_switching_conversation_branch()
+                                && !acp.is_restoring_conversation_tree()
+                                && acp.foreground_activity()
+                                    == acp_thread::ForegroundActivity::Idle,
+                            "The main conversation is not idle"
+                        );
+                        agent.read_with(cx, |agent, cx| {
+                            agent.check_dispatch_acceptance(&session_id, meta, cx)?;
+                            agent.check_dispatch_content(
+                                &session_id,
+                                meta,
+                                content.as_deref().unwrap_or_default(),
+                            )
+                        })??;
+                    }
                     let (message_id, retry_action) = if let Some(content) = content {
                         let message_id = ClientUserMessageId::new();
-                        let retry_action = agent.read_with(cx, |agent, cx| {
-                            let project_state = agent
-                                .session_project_state(&session_id)
-                                .context("Project state not found for session")?;
-                            anyhow::Ok(NativeRetryAction::for_prompt(
-                                content.clone(),
-                                project_state,
-                                cx,
-                            ))
-                        })??;
+                        let literal = author.is_dispatcher() || thread.read(cx).is_dispatch();
+                        let retry_action = if literal {
+                            anyhow::ensure!(
+                                !content.is_empty()
+                                    && content.iter().all(|block| {
+                                        matches!(block, acp_v2::ContentBlock::Text(_))
+                                    }),
+                                "Dispatch messages must contain only text"
+                            );
+                            NativeRetryAction::Prompt(content.clone())
+                        } else {
+                            agent.read_with(cx, |agent, cx| {
+                                let project_state = agent
+                                    .session_project_state(&session_id)
+                                    .context("Project state not found for session")?;
+                                anyhow::Ok(NativeRetryAction::for_prompt(
+                                    content.clone(),
+                                    project_state,
+                                    cx,
+                                ))
+                            })??
+                        };
                         let source = if matches!(retry_action, NativeRetryAction::Compact) {
                             Vec::new()
                         } else {
@@ -2817,11 +2908,18 @@ impl NativeAgentConnection {
                                 cx,
                             )
                         })?;
+                        // Native history is the commit point. A failed ACP mirror or
+                        // lost receipt must not make this target dispatchable again.
+                        if let crate::UserMessageAuthor::Dispatcher(meta) = &author {
+                            agent.update(cx, |agent, cx| {
+                                agent.accept_dispatch(&session_id, meta, cx);
+                            })?;
+                        }
                         acp_thread.update(cx, |thread, cx| {
                             thread.upsert_local_user_message_with_author(
                                 message_id.clone(),
                                 source,
-                                author.clone(),
+                                author,
                                 meta,
                                 cx,
                             )
@@ -2987,33 +3085,45 @@ impl NativeAgentConnection {
                 }
             };
 
-            if matches!(&result, Ok(acp_v2::StopReason::EndTurn)) {
-                let completed_turn = cx.update(|cx| -> Option<auto_review_runtime::CompletedTurn> {
-                    if thread.read(cx).is_review() {
-                        thread.update(cx, |thread, _| {
-                            thread.take_natural_turn();
-                        });
-                        return None;
-                    }
-                    let user_message_id = thread.update(cx, |thread, _| thread.take_natural_turn())?;
-                    let acp_thread = acp_thread.upgrade()?;
-                    auto_review_runtime::capture_completed_turn(
-                        acp_thread.read(cx),
-                        user_message_id,
-                        cx,
-                    )
-                });
-                if let Some(completed_turn) = completed_turn {
-                    agent
-                        .update(cx, |agent, cx| {
-                            agent.on_reviewable_turn_completed(
-                                &session_id,
-                                completed_turn,
-                                cx,
-                            );
-                        })
-                        .log_err();
-                }
+            // Drain both markers even if cancellation won the race with model
+            // completion. A retry or a compact command must not inherit them.
+            let (is_main, user_message_id, source) = thread.update(cx, |thread, _| {
+                (
+                    !thread.is_dispatch() && !thread.is_subagent(),
+                    thread.take_natural_turn(),
+                    thread.take_dispatch_source(),
+                )
+            });
+            if is_main
+                && matches!(&result, Ok(acp_v2::StopReason::EndTurn))
+                && let Some(user_message_id) = user_message_id
+            {
+                agent
+                    .update(cx, |agent, cx| {
+                        let Some(session) = agent.sessions.get(&session_id) else {
+                            return;
+                        };
+                        // Idle observers can submit or cancel synchronously before
+                        // the driver hands this turn to the dispatch runtime.
+                        if session.thread.entity_id() != thread.entity_id()
+                            || session.acp_thread.upgrade().is_none_or(|main| {
+                                session.developer_input_pending(main.read(cx), cx)
+                            })
+                            || session
+                                .execution
+                                .as_ref()
+                                .is_none_or(|execution| execution.cancellation.is_none())
+                        {
+                            return;
+                        }
+                        agent.on_dispatchable_turn_completed(
+                            &session_id,
+                            user_message_id,
+                            source,
+                            cx,
+                        );
+                    })
+                    .log_err();
             }
             // Save a subagent's outcome on its thread too, so reopening it shows the latest
             // run, including a retry from the subagent's own view. When the parent's tool
@@ -3088,14 +3198,11 @@ impl NativeAgentConnection {
                                         .map(acp_v2::ContentBlock::from)
                                         .collect::<Vec<_>>();
                                     let meta = match &message.author {
-                                        crate::UserMessageAuthor::Reviewer(meta) => {
-                                            serde_json::to_value(meta).ok().map(|value| {
-                                                acp_v2::Meta::from_iter([(
-                                                    crate::auto_review::REVIEW_MESSAGE_META_KEY
-                                                        .into(),
-                                                    value,
-                                                )])
-                                            })
+                                        crate::UserMessageAuthor::Dispatcher(meta) => {
+                                            Some(acp_v2::Meta::from_iter([(
+                                                DISPATCH_MESSAGE_META_KEY.into(),
+                                                serde_json::to_value(meta)?,
+                                            )]))
                                         }
                                         crate::UserMessageAuthor::Developer => None,
                                     };
@@ -3665,7 +3772,8 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
 
     fn cancel(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Result<()> {
         log::info!("Cancelling on session: {}", session_id);
-        self.0.update(cx, |agent, _cx| {
+        self.0.update(cx, |agent, cx| {
+            agent.cancel_active_dispatch(session_id, cx);
             agent.cancel_session(session_id);
         });
         Ok(())
@@ -3679,6 +3787,7 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         self.0.read_with(cx, |agent, _cx| {
             agent.sessions.get(session_id).map(|session| {
                 Rc::new(NativeAgentSessionTruncate {
+                    agent: self.0.downgrade(),
                     thread: session.thread.clone(),
                     acp_thread: session.acp_thread.clone(),
                 }) as _
@@ -3909,8 +4018,32 @@ impl AgentSessionList for NativeAgentSessionList {
 }
 
 struct NativeAgentSessionTruncate {
+    agent: WeakEntity<NativeAgent>,
     thread: Entity<Thread>,
     acp_thread: WeakEntity<AcpThread>,
+}
+
+impl NativeAgentSessionTruncate {
+    fn cancel_before_truncate(&self, cx: &mut App) -> Result<Task<Result<()>>> {
+        // Idle ACP sessions skip connection.cancel, but may still be dispatching.
+        let session_id = self.thread.read(cx).id().clone();
+        self.agent.update(cx, |agent, cx| {
+            let session = agent
+                .sessions
+                .get(&session_id)
+                .context("Session not found")?;
+            anyhow::ensure!(
+                session.acp_thread.entity_id() == self.acp_thread.entity_id(),
+                "Session was replaced"
+            );
+            agent.cancel_active_dispatch(&session_id, cx);
+            // Also fence a driver that just published Idle but has not handed
+            // its completed turn to the runtime yet.
+            agent.cancel_session(&session_id);
+            anyhow::Ok(())
+        })??;
+        self.acp_thread.update(cx, |thread, cx| thread.cancel(cx))
+    }
 }
 
 impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
@@ -3919,7 +4052,7 @@ impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
         client_user_message_id: acp_thread::ClientUserMessageId,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        let cancellation = match self.acp_thread.update(cx, |thread, cx| thread.cancel(cx)) {
+        let cancellation = match self.cancel_before_truncate(cx) {
             Ok(cancellation) => cancellation,
             Err(error) => return Task::ready(Err(error)),
         };
@@ -3949,7 +4082,7 @@ impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
         )],
         cx: &mut App,
     ) -> Task<Result<()>> {
-        let cancellation = match self.acp_thread.update(cx, |thread, cx| thread.cancel(cx)) {
+        let cancellation = match self.cancel_before_truncate(cx) {
             Ok(cancellation) => cancellation,
             Err(error) => return Task::ready(Err(error)),
         };
@@ -3978,7 +4111,7 @@ impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
         new_path: &[acp_thread::ConversationNodeId],
         cx: &mut App,
     ) -> Task<Result<()>> {
-        let cancellation = match self.acp_thread.update(cx, |thread, cx| thread.cancel(cx)) {
+        let cancellation = match self.cancel_before_truncate(cx) {
             Ok(cancellation) => cancellation,
             Err(error) => return Task::ready(Err(error)),
         };
@@ -5223,6 +5356,420 @@ mod internal_tests {
                 assert!(!markdown.contains("Ding"));
             });
         }
+    }
+
+    #[gpui::test(iterations = 3)]
+    async fn test_native_auto_dispatch_continues_once_then_completes(cx: &mut TestAppContext) {
+        use language_model::{LanguageModelToolUse, LanguageModelToolUseInput, StopReason};
+
+        let fake = init_test(cx);
+        let (_connection, agent, _project, main) = setup_native_agent_session(cx).await;
+        let session_id = main.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let model = fake.model("fake");
+        thread.update(cx, |thread, cx| {
+            thread.set_model(model.clone(), cx);
+            thread.set_title("Main".into(), cx);
+        });
+        agent.update(cx, |agent, cx| {
+            agent.toggle_auto_dispatch(&session_id, cx).expect("enable");
+        });
+        let next_request = |cx: &mut TestAppContext, stage: &str| {
+            cx.run_until_parked();
+            let mut requests = fake.pending_completions();
+            assert_eq!(requests.len(), 1, "expected only {stage}");
+            requests.pop().expect("one request")
+        };
+        let finish_text = |text: &str| {
+            fake.send_last_text(&model, text.to_owned());
+            fake.send_last_event(
+                &model,
+                LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+            );
+            fake.end_last(&model);
+        };
+        let goal = "Implement both stages";
+        let instruction = "/compact must remain literal: implement stage two";
+        // Use the UI receipt path: nobody awaits the first driver's completion.
+        let receipt = cx.update(|cx| {
+            let receipt = main.update(cx, |thread, cx| thread.send(vec![goal.into()], cx));
+            let session = agent.read(cx).sessions.get(&session_id).expect("main");
+            assert!(session.has_pending_developer_submission());
+            receipt
+        });
+        let Some(acp_thread::SubmissionResponse::Accepted(receipt)) = receipt.await.expect("send")
+        else {
+            panic!("expected native acceptance");
+        };
+        let mut attempts = Vec::new();
+        for (round, reply, facts) in [
+            (1, "Stage one done", "facts-1"),
+            (2, "Both done", "facts-2"),
+        ] {
+            let request = next_request(cx, "main execution");
+            assert_eq!(request.thread_id, Some(session_id.to_string()));
+            let input = request_texts_after_system(&request.messages).join("\n");
+            assert_eq!(input.matches(goal).count(), 1);
+            assert_eq!(input.matches(instruction).count(), usize::from(round == 2));
+            assert!(!input.contains("facts-1") && !input.contains("card-only"));
+            let target = agent.read_with(cx, |agent, cx| {
+                let session = agent.sessions.get(&session_id).expect("main");
+                assert!(!session.has_pending_developer_submission());
+                assert!(!session.dispatch.state.busy);
+                let target = thread.read(cx).last_user_message_id().expect("main user");
+                if round == 1 {
+                    assert_eq!(target.message_id(), receipt.message_id);
+                } else {
+                    assert_ne!(target.message_id(), receipt.message_id);
+                }
+                target
+            });
+            finish_text(reply);
+
+            let brief = next_request(cx, "Dispatch Brief");
+            assert_ne!(brief.thread_id, request.thread_id);
+            assert_eq!(brief.prompt_cache_key, request.thread_id);
+            assert!(brief.messages.starts_with(&request.messages));
+            assert_eq!(brief.messages.len(), request.messages.len() + 2);
+            assert_eq!(
+                brief
+                    .messages
+                    .get(request.messages.len())
+                    .expect("reply")
+                    .string_contents(),
+                reply
+            );
+            let card = thread.read_with(cx, |thread, _| {
+                assert_eq!(thread.dispatch_outcomes().len(), round as usize);
+                thread.dispatch_outcomes().last().expect("new card").clone()
+            });
+            assert_eq!(card.user_message_id, target);
+            assert_eq!(card.round, round);
+            assert_eq!(card.status, DispatchOutcomeStatus::Dispatching);
+            finish_text(facts);
+
+            let decision = next_request(cx, "Dispatch Agent");
+            assert_eq!(
+                decision.thread_id,
+                Some(card.dispatch_session_id.to_string())
+            );
+            assert_ne!(decision.thread_id, request.thread_id);
+            assert_ne!(decision.thread_id, brief.thread_id);
+            assert!(
+                decision
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == SubmitDispatchTool::NAME)
+            );
+            let evidence = request_texts_after_system(&decision.messages).join("\n");
+            assert!(
+                evidence.contains(facts) && evidence.contains(reply) && evidence.contains(goal)
+            );
+            if round == 2 {
+                assert!(!evidence.contains("facts-1") && !evidence.contains("card-only"));
+            }
+            // Do not keep a strong reference: the runtime must own the live session.
+            let attempt = agent.read_with(cx, |agent, cx| {
+                let session = agent
+                    .sessions
+                    .get(&card.dispatch_session_id)
+                    .expect("attempt");
+                assert!(session.thread.read(cx).is_dispatch());
+                assert!(session.acp_thread.is_upgradable());
+                session.acp_thread.clone()
+            });
+            attempts.push(attempt);
+            let submission = if round == 1 {
+                json!({"decision": "continue", "summary": "card-only", "next_prompt": instruction})
+            } else {
+                json!({"decision": "complete", "summary": "Goal met"})
+            };
+            fake.send_last_event(
+                &model,
+                LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                    id: format!("decision-{round}").into(),
+                    name: SubmitDispatchTool::NAME.into(),
+                    raw_input: submission.to_string(),
+                    input: LanguageModelToolUseInput::Json(submission),
+                    is_input_complete: true,
+                    thought_signature: None,
+                }),
+            );
+            fake.send_last_event(
+                &model,
+                LanguageModelCompletionEvent::Stop(StopReason::ToolUse),
+            );
+            fake.end_last(&model);
+        }
+        release_dropped_entities(cx);
+        assert!(fake.pending_completions().is_empty());
+        assert!(attempts.iter().all(|attempt| !attempt.is_upgradable()));
+        agent.read_with(cx, |agent, cx| {
+            assert_eq!(agent.sessions.len(), 1);
+            let session = agent.sessions.get(&session_id).expect("main");
+            session.ensure_dispatch_idle(cx).expect("main settled");
+            let state = &session.dispatch.state;
+            assert_eq!(state.round, 2);
+            assert!(!state.enabled && !state.busy && !state.has_turn);
+            let [first, second] = thread.read(cx).dispatch_outcomes() else {
+                panic!("expected exactly two cards");
+            };
+            assert!(first.is_final() && second.is_final());
+            assert_eq!(first.decision, Some(DispatchDecision::Continue));
+            assert_eq!(second.decision, Some(DispatchDecision::Complete));
+            assert_ne!(first.dispatch_id, second.dispatch_id);
+            assert_ne!(first.dispatch_session_id, second.dispatch_session_id);
+            let main = main.read(cx);
+            assert!(!main.has_unsettled_submissions());
+            let mut users = main
+                .entries()
+                .iter()
+                .filter_map(acp_thread::AgentThreadEntry::user_message);
+            assert_eq!(
+                users.next().expect("goal").author,
+                UserMessageAuthor::Developer
+            );
+            let message = users.next().expect("accepted instruction");
+            assert!(users.next().is_none());
+            assert_eq!(message.client_id.as_ref(), Some(&second.user_message_id));
+            let author = UserMessageAuthor::Dispatcher(DispatcherMessageMeta {
+                dispatch_id: first.dispatch_id.clone(),
+                dispatch_session_id: first.dispatch_session_id.clone(),
+                round: first.round,
+            });
+            assert_eq!(message.author, author);
+            assert_eq!(UserMessageAuthor::from_meta(message.meta.as_ref()), author);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_dispatch_frozen_brief_overflow_cannot_resume(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (connection, agent, _project, main) = setup_native_agent_session(cx).await;
+        let id = main.read_with(cx, |main, _| main.session_id().clone());
+        let model = fake.model("fake");
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &id, cx));
+        thread.update(cx, |thread, cx| {
+            thread.set_title("Main".into(), cx);
+            thread.set_model(model.clone(), cx);
+        });
+        agent
+            .update(cx, |agent, cx| agent.toggle_auto_dispatch(&id, cx))
+            .expect("enable");
+        main.update(cx, |main, cx| main.send(vec!["task".into()], cx))
+            .await
+            .expect("receipt")
+            .expect("accepted");
+        cx.run_until_parked();
+        fake.queue_input_token_count(u64::MAX);
+        fake.send_last_text(&model, "done");
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        let card = thread.read_with(cx, |thread, _| {
+            thread
+                .dispatch_outcomes()
+                .last()
+                .expect("paused card")
+                .clone()
+        });
+        assert_eq!(card.status, DispatchOutcomeStatus::Paused);
+        assert!(!card.failed && card.decision.is_none());
+        let state = cx
+            .update(|cx| connection.auto_dispatch_state(&id, cx))
+            .expect("state");
+        assert!(!state.has_turn && !state.busy);
+        agent
+            .update(cx, |agent, cx| {
+                agent.resume_dispatch(&id, &card.dispatch_id, cx)
+            })
+            .expect_err("a frozen request cannot be retried unchanged");
+        assert!(fake.pending_completions().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_queued_input_prevents_dispatch_before_native_submission(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (_connection, agent, _project, main) = setup_native_agent_session(cx).await;
+        let session_id = main.read_with(cx, |main, _| main.session_id().clone());
+        let model = fake.model("fake");
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        thread.update(cx, |thread, cx| {
+            thread.set_model(model.clone(), cx);
+            thread.set_title("Main".into(), cx);
+        });
+        agent
+            .update(cx, |agent, cx| agent.toggle_auto_dispatch(&session_id, cx))
+            .expect("enable");
+        main.update(cx, |main, cx| main.send(vec!["first".into()], cx))
+            .await
+            .expect("receipt")
+            .expect("accepted");
+        cx.run_until_parked();
+        let queued = main.read_with(cx, |main, _| main.reserve_queued_developer_input());
+        fake.send_last_text(&model, "done");
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        agent.read_with(cx, |agent, cx| {
+            let session = agent.sessions.get(&session_id).expect("main");
+            assert!(!session.has_pending_developer_submission());
+            assert!(session.ensure_dispatch_idle(cx).is_err());
+            assert_eq!(session.dispatch.state.round, 0);
+            assert!(thread.read(cx).dispatch_outcomes().is_empty());
+        });
+        drop(queued);
+        cx.run_until_parked();
+        assert!(fake.pending_completions().is_empty());
+        agent.read_with(cx, |agent, cx| {
+            let session = agent.sessions.get(&session_id).expect("main");
+            session.ensure_dispatch_idle(cx).expect("released");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_native_pending_developer_receipts_fence_dispatch(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (connection, agent, _project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        cx.update(|cx| {
+            let (prompt, _) =
+                connection.submit_native(session_id.clone(), Some(vec!["withdrawn".into()]), cx);
+            let (retry, _) = connection.submit_native(session_id.clone(), None, cx);
+            let session = agent.read(cx).sessions.get(&session_id).expect("session");
+            assert!(session.ensure_dispatch_idle(cx).is_err());
+            drop(prompt);
+            assert!(session.has_pending_developer_submission());
+            drop(retry);
+        });
+        cx.run_until_parked();
+        agent.read_with(cx, |agent, cx| {
+            let session = agent.sessions.get(&session_id).expect("session");
+            session.ensure_dispatch_idle(cx).expect("receipts dropped");
+            assert!(session.thread.read(cx).last_user_message_id().is_none());
+        });
+        assert!(fake.pending_completions().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_native_late_dispatch_never_interrupts_or_appends(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (connection, agent, _project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let model = fake.model("fake");
+        thread.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let receipt = acp_thread
+            .update(cx, |thread, cx| thread.send(vec!["developer".into()], cx))
+            .await
+            .expect("developer receipt");
+        let Some(acp_thread::SubmissionResponse::Accepted(receipt)) = receipt else {
+            panic!("developer prompt was not accepted");
+        };
+        cx.run_until_parked();
+        let request = fake.pending_completions_for(&model).pop().expect("request");
+        let send_late = |cx: &mut App| {
+            connection.send_dispatcher_prompt_and_wait(
+                acp_thread.clone(),
+                vec!["/compact".into()],
+                DispatcherMessageMeta {
+                    dispatch_id: "stale".into(),
+                    dispatch_session_id: acp_v2::SessionId::new("old-attempt"),
+                    round: 1,
+                },
+                cx,
+            )
+        };
+        cx.update(send_late).await.expect_err("main turn is busy");
+        acp_thread.read_with(cx, |thread, _| {
+            assert!(matches!(
+                thread.foreground_state(),
+                Some(acp_v2::StateUpdate::Running(_))
+            ));
+        });
+        fake.send_text(&model, &request, "done");
+        fake.end_stream(&model, &request);
+        cx.run_until_parked();
+        agent.read_with(cx, |agent, cx| {
+            let session = agent.sessions.get(&session_id).expect("session");
+            session
+                .ensure_dispatch_idle(cx)
+                .expect("receipt-only turn finished");
+        });
+        cx.update(send_late)
+            .await
+            .expect_err("no active dispatch attempt");
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread
+                    .last_user_message_id()
+                    .expect("developer")
+                    .message_id(),
+                receipt.message_id
+            );
+        });
+        acp_thread.read_with(cx, |thread, _| {
+            assert!(thread.recoverable_submissions().next().is_none());
+            assert!(!thread.entries().iter().any(|entry| matches!(
+                entry,
+                acp_thread::AgentThreadEntry::UserMessage(message) if message.author.is_dispatcher()
+            )));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_native_dispatch_session_treats_slash_as_text(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (connection, agent, project, main) = setup_native_agent_session(cx).await;
+        let model = fake.model("fake");
+        let dispatch = cx.update(|cx| {
+            let parent_session_id = main.read(cx).session_id().clone();
+            let parent = native_thread_for_session(&agent, &parent_session_id, cx);
+            parent.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+            let profile_id = agent_settings::AgentProfileId(DISPATCH_DEFAULT_PROFILE.into());
+            let context = DispatchContext {
+                parent_session_id,
+                dispatched_user_message_id: ClientUserMessageId::new(),
+                branch_id: 0,
+                round: 1,
+                profile_id: profile_id.clone(),
+            };
+            let thread = cx.new(|cx| Thread::new_dispatch(&parent, context, profile_id, cx));
+            thread.update(cx, |thread, _| {
+                thread.set_dispatch_evidence("evidence".into())
+            });
+            agent.update(cx, |agent, cx| {
+                agent.register_session(thread, project.entity_id(), cx)
+            })
+        });
+        assert!(dispatch.read_with(cx, |thread, _| thread.is_dispatch_session()));
+        let completion = cx.update(|cx| {
+            connection.send_and_wait_for_completion(dispatch.clone(), vec!["/compact".into()], cx)
+        });
+        cx.run_until_parked();
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("dispatch request");
+        assert!(
+            request_texts_after_system(&request.messages)
+                .iter()
+                .any(|text| text.contains("/compact"))
+        );
+        dispatch
+            .update(cx, |thread, cx| thread.cancel(cx))
+            .await
+            .expect("cancel dispatch");
+        assert_eq!(
+            completion.await.expect("stopped"),
+            acp_v2::StopReason::Cancelled
+        );
     }
 
     #[gpui::test]
@@ -6692,6 +7239,75 @@ mod internal_tests {
             assert_eq!(thread.title(), Some("Saved title".into()));
             assert!(!thread.has_provisional_title());
         });
+    }
+
+    #[gpui::test]
+    async fn test_load_session_restores_dispatch_history_not_attempt(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (connection, agent, project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let mut saved = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+        let restored_id = acp_v2::SessionId::new("dispatch-history");
+        let meta = DispatcherMessageMeta {
+            dispatch_id: "card".into(),
+            dispatch_session_id: acp_v2::SessionId::new("attempt"),
+            round: 27,
+        };
+        let author = UserMessageAuthor::Dispatcher(meta.clone());
+        saved.messages.push(Arc::new(Message::User(UserMessage {
+            id: ClientUserMessageId::new(),
+            content: Arc::from([UserMessageContent::Text("/compact".into())]),
+            author: author.clone(),
+        })));
+        for round in [meta.round, 3] {
+            let context = DispatchContext {
+                parent_session_id: restored_id.clone(),
+                dispatched_user_message_id: ClientUserMessageId::new(),
+                branch_id: 0,
+                round,
+                profile_id: agent_settings::AgentProfileId(DISPATCH_DEFAULT_PROFILE.into()),
+            };
+            saved.dispatch_outcomes.push(DispatchOutcome::failed(
+                format!("failed-{round}"),
+                acp_v2::SessionId::new(format!("attempt-{round}")),
+                &context,
+                None,
+                "interrupted".into(),
+            ));
+        }
+        let paths = PathList::new(&[Path::new("/a")]);
+        let database = cx
+            .update(|cx| ThreadsDatabase::connect(cx))
+            .await
+            .expect("database");
+        database
+            .save_thread(restored_id.clone(), saved, paths.clone())
+            .await
+            .expect("save");
+        let restored = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .load_session(restored_id.clone(), project, paths, None, cx)
+            })
+            .await
+            .expect("load");
+        cx.run_until_parked();
+        restored.read_with(cx, |thread, cx| {
+            let Some(acp_thread::AgentThreadEntry::UserMessage(message)) = thread.entries().last()
+            else {
+                panic!("expected replayed Dispatch Instruction");
+            };
+            assert_eq!(message.author, author);
+            assert_eq!(UserMessageAuthor::from_meta(message.meta.as_ref()), author);
+            let state = connection
+                .auto_dispatch_state(&restored_id, cx)
+                .expect("state");
+            assert_eq!(state.round, meta.round);
+            assert!(!state.busy && !state.has_turn && !state.waiting_for_user);
+        });
+        assert!(fake.pending_completions().is_empty());
     }
 
     #[gpui::test]

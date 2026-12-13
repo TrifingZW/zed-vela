@@ -23,7 +23,7 @@ mod read_file_tool;
 mod rename_tool;
 mod skill_tool;
 mod spawn_agent_tool;
-mod submit_review_tool;
+mod submit_dispatch_tool;
 mod symbol_locator;
 mod terminal_tool;
 mod tool_permissions;
@@ -93,7 +93,7 @@ pub use read_file_tool::*;
 pub use rename_tool::*;
 pub use skill_tool::*;
 pub use spawn_agent_tool::*;
-pub use submit_review_tool::*;
+pub use submit_dispatch_tool::*;
 pub use symbol_locator::*;
 
 pub use terminal_tool::*;
@@ -220,7 +220,7 @@ tools! {
     RenameTool,
     SkillTool,
     SpawnAgentTool,
-    SubmitReviewTool,
+    SubmitDispatchTool,
     TerminalTool,
     WebSearchTool,
     WriteFileTool,

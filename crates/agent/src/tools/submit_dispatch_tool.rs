@@ -1,41 +1,38 @@
 use std::sync::Arc;
 
-use crate::{
-    AgentTool, ToolCallEventStream, ToolInput,
-    auto_review::{REVIEW_PROTOCOL_VERSION, ReviewSubmission},
-};
+use crate::{AgentTool, DispatchSubmission, ToolCallEventStream, ToolInput};
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
 use gpui::{App, SharedString, Task};
 use language_model::LanguageModelToolResultContent;
 use serde::{Deserialize, Serialize};
 
-/// Terminal tool used by a review session to publish its structured verdict.
-pub struct SubmitReviewTool;
+/// Terminal tool used by the Dispatch Agent to submit a decision.
+pub struct SubmitDispatchTool;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum SubmitReviewOutput {
+pub enum SubmitDispatchOutput {
     Recorded { recorded: bool },
     Error { error: String },
 }
 
-impl From<SubmitReviewOutput> for LanguageModelToolResultContent {
-    fn from(value: SubmitReviewOutput) -> Self {
+impl From<SubmitDispatchOutput> for LanguageModelToolResultContent {
+    fn from(value: SubmitDispatchOutput) -> Self {
         match value {
-            SubmitReviewOutput::Recorded { .. } => {
-                "The review verdict was recorded. End the review turn now.".into()
+            SubmitDispatchOutput::Recorded { .. } => {
+                "Dispatch decision recorded. End this turn now.".into()
             }
-            SubmitReviewOutput::Error { error } => error.into(),
+            SubmitDispatchOutput::Error { error } => error.into(),
         }
     }
 }
 
-impl AgentTool for SubmitReviewTool {
-    type Input = ReviewSubmission;
-    type Output = SubmitReviewOutput;
+impl AgentTool for SubmitDispatchTool {
+    type Input = DispatchSubmission;
+    type Output = SubmitDispatchOutput;
 
-    const NAME: &'static str = "submit_review";
+    const NAME: &'static str = "submit_dispatch";
 
     fn kind() -> acp_v2::ToolKind {
         acp_v2::ToolKind::Other
@@ -47,8 +44,8 @@ impl AgentTool for SubmitReviewTool {
         _cx: &mut App,
     ) -> SharedString {
         match input {
-            Ok(input) => format!("Submit review: {:?}", input.decision).into(),
-            Err(_) => "Submit review".into(),
+            Ok(input) => format!("Submit dispatch decision: {}", input.decision.label()).into(),
+            Err(_) => "Submit dispatch decision".into(),
         }
     }
 
@@ -70,20 +67,26 @@ impl AgentTool for SubmitReviewTool {
             let input = input
                 .recv()
                 .await
-                .map_err(|error| SubmitReviewOutput::Error {
+                .map_err(|error| SubmitDispatchOutput::Error {
                     error: error.to_string(),
                 })?;
-            if input.version != REVIEW_PROTOCOL_VERSION {
-                return Err(SubmitReviewOutput::Error {
-                    error: "Unsupported review protocol version.".into(),
-                });
-            }
             input
                 .validate()
-                .map_err(|error| SubmitReviewOutput::Error {
+                .map_err(|error| SubmitDispatchOutput::Error {
                     error: error.to_string(),
                 })?;
-            Ok(SubmitReviewOutput::Recorded { recorded: true })
+            Ok(SubmitDispatchOutput::Recorded { recorded: true })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submitting_a_dispatch_ends_the_turn() {
+        assert_eq!(SubmitDispatchTool::NAME, "submit_dispatch");
+        assert!(SubmitDispatchTool.ends_turn());
     }
 }

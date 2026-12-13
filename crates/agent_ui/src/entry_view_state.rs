@@ -329,7 +329,8 @@ impl EntryViewState {
                 let source_is_representable = source_blocks
                     .iter()
                     .all(acp_thread::content::can_convert_to_v1);
-                let is_editable = can_rewind && source_is_representable;
+                let is_editable =
+                    !message.author.is_dispatcher() && can_rewind && source_is_representable;
                 if let Some(Entry::UserMessage {
                     editor,
                     synced_source_version,

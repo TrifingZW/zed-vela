@@ -168,7 +168,7 @@ pub fn command_category_from_meta(meta: Option<&acp_v2::Meta>) -> Option<Command
 
 /// Key used in ACP ToolCall meta to store the session id and message indexes
 pub const SUBAGENT_SESSION_INFO_META_KEY: &str = "subagent_session_info";
-pub const REVIEWER_MESSAGE_META_KEY: &str = "reviewer_message";
+pub const DISPATCHER_MESSAGE_META_KEY: &str = "dispatcher_message";
 
 pub const SANDBOX_AUTHORIZATION_META_KEY: &str = "sandbox_authorization";
 
@@ -334,9 +334,11 @@ pub fn subagent_session_info_from_meta(meta: &Option<acp_v2::Meta>) -> Option<Su
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewerMessageMeta {
-    pub review_id: String,
-    pub review_session_id: acp_v2::SessionId,
+pub struct DispatcherMessageMeta {
+    #[serde(alias = "review_id")]
+    pub dispatch_id: String,
+    #[serde(alias = "review_session_id")]
+    pub dispatch_session_id: acp_v2::SessionId,
     pub round: u32,
 }
 
@@ -345,12 +347,25 @@ pub struct ReviewerMessageMeta {
 pub enum UserMessageAuthor {
     #[default]
     Developer,
-    Reviewer(ReviewerMessageMeta),
+    #[serde(alias = "reviewer")]
+    Dispatcher(DispatcherMessageMeta),
 }
 
 impl UserMessageAuthor {
-    pub fn is_reviewer(&self) -> bool {
-        matches!(self, Self::Reviewer(_))
+    fn dispatcher_value(meta: &acp_v2::Meta) -> Option<&serde_json::Value> {
+        meta.get(DISPATCHER_MESSAGE_META_KEY)
+            .or_else(|| meta.get("reviewer_message"))
+    }
+
+    pub fn from_meta(meta: Option<&acp_v2::Meta>) -> Self {
+        meta.and_then(Self::dispatcher_value)
+            .and_then(|value| DispatcherMessageMeta::deserialize(value).ok())
+            .map(Self::Dispatcher)
+            .unwrap_or_default()
+    }
+
+    pub fn is_dispatcher(&self) -> bool {
+        matches!(self, Self::Dispatcher(_))
     }
 }
 
@@ -384,8 +399,8 @@ pub enum MessageKind {
 impl UserMessage {
     fn to_markdown(&self, cx: &App) -> String {
         let mut markdown = String::new();
-        let heading = if self.author.is_reviewer() {
-            "Review Agent"
+        let heading = if self.author.is_dispatcher() {
+            "Dispatch Agent"
         } else {
             "User"
         };
@@ -3903,10 +3918,18 @@ fn stop_reason_from_v1(reason: &acp_v1::StopReason) -> Option<acp_v2::StopReason
     })
 }
 
+/// Keeps priority for a developer message without interrupting the running turn.
+/// A view or a send preparation can be dropped without an explicit cancellation.
+#[must_use]
+pub struct QueuedDeveloperInput {
+    _reservation: Rc<()>,
+}
+
 pub struct AcpThread {
     session_info: AgentSessionInfo,
     parent_session_id: Option<acp_v2::SessionId>,
-    is_review_session: bool,
+    is_dispatch_session: bool,
+    queued_developer_input: Rc<()>,
     /// Child sessions this session owns, such as subagents, in registration order.
     subagents: IndexMap<acp_v2::SessionId, Entity<AcpThread>>,
     /// Set when this session is an ACP subagent announced by its parent.
@@ -4285,7 +4308,8 @@ impl AcpThread {
         let receipt_submissions = connection.receipt_submissions(&session_id, cx);
         Self {
             parent_session_id,
-            is_review_session: false,
+            is_dispatch_session: false,
+            queued_developer_input: Rc::new(()),
             session_info: AgentSessionInfo {
                 session_id,
                 work_dirs,
@@ -4402,12 +4426,22 @@ impl AcpThread {
         self.parent_session_id.as_ref()
     }
 
-    pub fn is_review_session(&self) -> bool {
-        self.is_review_session
+    pub fn is_dispatch_session(&self) -> bool {
+        self.is_dispatch_session
     }
 
-    pub fn set_review_session(&mut self, is_review_session: bool) {
-        self.is_review_session = is_review_session;
+    pub fn set_dispatch_session(&mut self, is_dispatch_session: bool) {
+        self.is_dispatch_session = is_dispatch_session;
+    }
+
+    pub fn reserve_queued_developer_input(&self) -> QueuedDeveloperInput {
+        QueuedDeveloperInput {
+            _reservation: self.queued_developer_input.clone(),
+        }
+    }
+
+    pub fn has_queued_developer_input(&self) -> bool {
+        Rc::strong_count(&self.queued_developer_input) > 1
     }
 
     pub fn prompt_capabilities(&self) -> &acp_v2::PromptCapabilities {
@@ -4997,7 +5031,10 @@ impl AcpThread {
 
     /// Gates editing user messages and rewinding the thread to them.
     pub fn can_rewind_to(&self, client_id: Option<&ClientUserMessageId>, cx: &App) -> bool {
-        client_id.is_some() && self.parent_session_id.is_none() && self.supports_truncate(cx)
+        !self.is_dispatch_session()
+            && client_id.is_some()
+            && self.parent_session_id.is_none()
+            && self.supports_truncate(cx)
     }
 
     pub fn work_dirs(&self) -> Option<&PathList> {
@@ -6134,7 +6171,22 @@ impl AcpThread {
                 message_content.replace(replacement, &language_registry, path_style, cx);
             }
         }
-        meta.apply(message_meta);
+        // Native messages can carry an explicit author without duplicating it in ACP
+        // metadata. An unrelated v2 key patch must not reset that author.
+        let updates_author = kind == MessageKind::User
+            && match &meta {
+                MetadataUpdate::V2(MaybeUndefined::Value(patch)) => {
+                    UserMessageAuthor::dispatcher_value(patch).is_some()
+                }
+                _ => true,
+            };
+        if meta.apply(message_meta)
+            && updates_author
+            && let Some(AgentThreadEntry::UserMessage(message)) =
+                self.entries.get_mut(location.entry_index())
+        {
+            message.author = UserMessageAuthor::from_meta(message.meta.as_ref());
+        }
         self.emit_message_update(location, previous_entry_count, cx);
         if kind == MessageKind::User {
             self.refresh_conversation_branch_label(location.entry_index(), cx);
@@ -8382,7 +8434,12 @@ impl AcpThread {
             };
             message.client_id = Some(id);
             message.is_optimistic = false;
-            message.author = author;
+            // A content-only upsert must not erase the original attribution.
+            if author.is_dispatcher() {
+                message.author = author;
+            } else if meta.is_some() {
+                message.author = UserMessageAuthor::from_meta(meta.as_ref());
+            }
             if meta.is_some() {
                 message.meta = meta;
             }
@@ -8466,6 +8523,9 @@ impl AcpThread {
     }
 
     pub fn can_retry(&self, cx: &App) -> bool {
+        if self.is_dispatch_session() {
+            return false;
+        }
         let supports_retry = match self.submissions.transport() {
             SubmissionTransport::Receipt(submissions) => submissions.supports_retry(),
             SubmissionTransport::Completion => {
@@ -20232,8 +20292,98 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_dispatcher_author_reads_legacy_names_and_writes_dispatch_names() {
+        let legacy = json!({"review_id": "d1", "review_session_id": "s1", "round": 2});
+        let author: UserMessageAuthor =
+            serde_json::from_value(json!({"reviewer": legacy})).expect("legacy author");
+        let current = json!({"dispatch_id": "d1", "dispatch_session_id": "s1", "round": 2});
+        assert_eq!(
+            serde_json::to_value(&author).expect("serialize author"),
+            json!({"dispatcher": current})
+        );
+        let mut meta = acp_v2::Meta::from_iter([("reviewer_message".into(), legacy)]);
+        assert_eq!(UserMessageAuthor::from_meta(Some(&meta)), author);
+        meta.insert(DISPATCHER_MESSAGE_META_KEY.into(), json!({"round": 3}));
+        assert_eq!(
+            UserMessageAuthor::from_meta(Some(&meta)),
+            UserMessageAuthor::Developer
+        );
+    }
+
     #[gpui::test]
-    fn test_reviewer_user_message_exports_as_review_agent(cx: &mut App) {
+    async fn test_dispatcher_attribution_on_local_and_replayed_messages(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            let expected = DispatcherMessageMeta {
+                dispatch_id: "d1".into(),
+                dispatch_session_id: acp_v2::SessionId::new("s1"),
+                round: 2,
+            };
+            let meta = acp_v2::Meta::from_iter([(
+                DISPATCHER_MESSAGE_META_KEY.into(),
+                serde_json::to_value(&expected).expect("dispatch metadata"),
+            )]);
+            let id = ClientUserMessageId::new();
+            thread
+                .upsert_local_user_message_with_meta(
+                    id.clone(),
+                    vec!["next".into()],
+                    Some(meta),
+                    cx,
+                )
+                .expect("local instruction");
+            thread
+                .upsert_local_user_message(id, vec!["next with answer".into()], cx)
+                .expect("update the same instruction");
+            let explicit_id = ClientUserMessageId::new();
+            thread
+                .upsert_local_user_message_with_author(
+                    explicit_id.clone(),
+                    vec!["next".into()],
+                    UserMessageAuthor::Dispatcher(expected.clone()),
+                    None,
+                    cx,
+                )
+                .expect("explicit author without metadata");
+            for patch in [
+                json!({"messageId": explicit_id.message_id(), "_meta": {"other": true}}),
+                json!({"messageId": "history", "_meta": {"reviewer_message": {
+                    "review_id": "d1", "review_session_id": "s1", "round": 2
+                }}}),
+                json!({"messageId": "history", "content": [{"type": "text", "text": "next"}]}),
+            ] {
+                thread
+                    .upsert_user_message(serde_json::from_value(patch).expect("user patch"), cx)
+                    .expect("replay instruction");
+            }
+            assert_eq!(thread.entries().len(), 3);
+            for entry in thread.entries() {
+                let AgentThreadEntry::UserMessage(message) = entry else {
+                    panic!("expected a user message");
+                };
+                assert_eq!(
+                    message.author,
+                    UserMessageAuthor::Dispatcher(expected.clone())
+                );
+            }
+            thread
+                .upsert_user_message(
+                    serde_json::from_value(json!({"messageId": "history", "_meta": null}))
+                        .expect("clear metadata"),
+                    cx,
+                )
+                .expect("remove dispatch attribution");
+            assert!(matches!(
+                thread.entries().last(),
+                Some(AgentThreadEntry::UserMessage(message)) if !message.author.is_dispatcher()
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn test_dispatcher_user_message_exports_as_dispatch_agent(cx: &mut App) {
         let message = UserMessage {
             identity: MessageIdentity::Legacy(None),
             meta: None,
@@ -20241,13 +20391,13 @@ mod tests {
             is_optimistic: false,
             content: MessageContent::default(),
             indented: false,
-            author: UserMessageAuthor::Reviewer(ReviewerMessageMeta {
-                review_id: "review-1".into(),
-                review_session_id: acp_v2::SessionId::new("review-session"),
+            author: UserMessageAuthor::Dispatcher(DispatcherMessageMeta {
+                dispatch_id: "dispatch-1".into(),
+                dispatch_session_id: acp_v2::SessionId::new("dispatch-session"),
                 round: 1,
             }),
         };
-        assert!(message.to_markdown(cx).starts_with("## Review Agent\n"));
+        assert!(message.to_markdown(cx).starts_with("## Dispatch Agent\n"));
     }
 
     #[gpui::test]

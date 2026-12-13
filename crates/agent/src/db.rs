@@ -72,12 +72,16 @@ pub struct DbThread {
     pub profile: Option<AgentProfileId>,
     #[serde(default)]
     pub subagent_context: Option<crate::SubagentContext>,
-    #[serde(default)]
-    pub review_context: Option<crate::ReviewContext>,
-    #[serde(default)]
-    pub review_outcomes: Vec<crate::ReviewOutcome>,
-    #[serde(default)]
-    pub auto_review_settings: crate::AutoReviewSettings,
+    #[serde(default, alias = "review_context")]
+    pub dispatch_context: Option<crate::DispatchContext>,
+    #[serde(
+        default,
+        alias = "review_outcomes",
+        deserialize_with = "restore_dispatch_outcomes"
+    )]
+    pub dispatch_outcomes: Vec<crate::DispatchOutcome>,
+    #[serde(default, alias = "auto_review_settings")]
+    pub auto_dispatch_settings: crate::AutoDispatchSettings,
     #[serde(default)]
     pub speed: Option<Speed>,
     #[serde(default)]
@@ -104,6 +108,29 @@ pub struct DbThread {
     /// in their initial single-node state.
     #[serde(default)]
     pub conversation_tree: Option<DbConversationTree>,
+}
+
+fn restore_dispatch_outcomes<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::DispatchOutcome>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::{DispatchDecision, DispatchOutcome, DispatchOutcomeStatus};
+
+    let mut outcomes = Vec::<DispatchOutcome>::deserialize(deserializer)?;
+    for outcome in &mut outcomes {
+        // A submitted question is final for the tool turn, but its pending form
+        // belongs to the old process just like an in-flight model request.
+        let waiting_for_answer = outcome.is_final()
+            && outcome.decision == Some(DispatchDecision::NeedsUser)
+            && outcome.answer.is_none();
+        if outcome.status == DispatchOutcomeStatus::Dispatching || waiting_for_answer {
+            outcome.status = DispatchOutcomeStatus::Interrupted;
+            outcome.summary = "Auto Dispatch was interrupted when the session closed.".into();
+        }
+    }
+    Ok(outcomes)
 }
 
 /// Persisted conversation tree: the node structure plus the messages of every
@@ -199,9 +226,9 @@ impl SharedThread {
             model: self.model,
             profile: None,
             subagent_context: None,
-            review_context: None,
-            review_outcomes: Vec::new(),
-            auto_review_settings: Default::default(),
+            dispatch_context: None,
+            dispatch_outcomes: Vec::new(),
+            auto_dispatch_settings: Default::default(),
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,
@@ -393,9 +420,9 @@ impl DbThread {
             model: thread.model,
             profile: thread.profile,
             subagent_context: None,
-            review_context: None,
-            review_outcomes: Vec::new(),
-            auto_review_settings: Default::default(),
+            dispatch_context: None,
+            dispatch_outcomes: Vec::new(),
+            auto_dispatch_settings: Default::default(),
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,
@@ -587,7 +614,7 @@ impl ThreadsDatabase {
             .map(|ctx| ctx.parent_thread_id.0.clone())
             .or_else(|| {
                 thread
-                    .review_context
+                    .dispatch_context
                     .as_ref()
                     .map(|ctx| ctx.parent_session_id.0.clone())
             });
@@ -1017,6 +1044,125 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_dispatch_data_restores_without_replaying() -> Result<()> {
+        use crate::{AutoDispatchState, DispatchOutcomeStatus};
+        use serde_json::json;
+
+        let message_id = ClientUserMessageId::new();
+        let outcome = json!({
+            "review_id": "attempt-1",
+            "review_session_id": "child",
+            "user_message_id": message_id,
+            "round": 1,
+            "summary": "Checking progress",
+            "profile_id": "ask",
+            "created_at": "2026-01-01T00:00:00Z",
+            "status": "reviewing",
+            "decision": "needs_user",
+            "question": "Which scope?",
+            "options": ["Vela only", "All"],
+            "answer": "Vela only"
+        });
+        let legacy = json!({
+            "version": DbThread::VERSION,
+            "title": "History",
+            "messages": [],
+            "updated_at": "2026-01-01T00:00:00Z",
+            "review_context": {
+                "parent_session_id": "parent",
+                "reviewed_user_message_id": message_id,
+                "branch_id": 2,
+                "round": 1,
+                "profile_id": "ask"
+            },
+            "review_outcomes": [outcome],
+            "auto_review_settings": {"enabled": true, "brief": "Only plan", "profile_id": "custom"}
+        });
+        let restored = DbThread::from_json(&serde_json::to_vec(&legacy)?)?;
+        let context = restored
+            .dispatch_context
+            .as_ref()
+            .expect("restored context");
+        assert_eq!(context.dispatched_user_message_id, message_id);
+        let [card] = restored.dispatch_outcomes.as_slice() else {
+            panic!("expected one restored card");
+        };
+        assert_eq!(card.status, DispatchOutcomeStatus::Interrupted);
+        assert!(card.can_resume_dispatch());
+        assert_eq!(card.answer.as_deref(), Some("Vela only"));
+        assert!(restored.messages.is_empty());
+        let state = AutoDispatchState::from_settings(&restored.auto_dispatch_settings);
+        assert!(state.enabled);
+        assert_eq!(state.brief, "Only plan");
+        assert_eq!(state.profile_id, AgentProfileId("custom".into()));
+        assert!(!state.busy && !state.waiting_for_user && !state.has_turn);
+        assert_eq!(state.round, 0);
+
+        let saved = serde_json::to_value(&restored)?;
+        assert_eq!(
+            saved["dispatch_context"]["dispatched_user_message_id"],
+            json!(message_id)
+        );
+        assert_eq!(saved["dispatch_outcomes"][0]["dispatch_id"], "attempt-1");
+        assert_eq!(
+            saved["dispatch_outcomes"][0]["dispatch_session_id"],
+            "child"
+        );
+        assert_eq!(saved["dispatch_outcomes"][0]["status"], "interrupted");
+        assert_eq!(
+            saved["auto_dispatch_settings"],
+            legacy["auto_review_settings"]
+        );
+        for key in ["review_context", "review_outcomes", "auto_review_settings"] {
+            assert!(saved.get(key).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_active_dispatch_cards_are_interrupted_on_load() -> Result<()> {
+        use crate::DispatchOutcomeStatus::*;
+        use serde_json::json;
+
+        let mut card = json!({
+            "dispatch_id": "attempt-2",
+            "dispatch_session_id": "child",
+            "user_message_id": ClientUserMessageId::new(),
+            "round": 2,
+            "summary": "Existing summary",
+            "profile_id": "ask",
+            "created_at": "2026-01-01T00:00:00Z",
+            "decision": "complete"
+        });
+        let mut thread = serde_json::to_value(make_thread("History", Utc::now()))?;
+        thread["dispatch_outcomes"] = json!([card]);
+        let restored: DbThread = serde_json::from_value(thread.clone())?;
+        assert_eq!(
+            restored.dispatch_outcomes.first().map(|card| card.status),
+            Some(Final)
+        );
+
+        for (status, decision, expected) in [
+            ("dispatching", None, Interrupted),
+            ("final", Some("needs_user"), Interrupted),
+            ("paused", Some("needs_user"), Paused),
+            ("interrupted", None, Interrupted),
+            ("final", Some("continue"), Final),
+        ] {
+            card["status"] = json!(status);
+            card["decision"] = json!(decision);
+            thread["dispatch_outcomes"] = json!([card]);
+            let restored: DbThread = serde_json::from_value(thread.clone())?;
+            let outcome = restored.dispatch_outcomes.first().expect("restored card");
+            assert_eq!(outcome.status, expected);
+            if expected != Interrupted || status == "interrupted" {
+                assert_eq!(outcome.summary, "Existing summary");
+            }
+        }
+        Ok(())
+    }
+
     fn make_thread(title: &str, updated_at: DateTime<Utc>) -> DbThread {
         DbThread {
             title: title.to_string().into(),
@@ -1029,9 +1175,9 @@ mod tests {
             model: None,
             profile: None,
             subagent_context: None,
-            review_context: None,
-            review_outcomes: Vec::new(),
-            auto_review_settings: Default::default(),
+            dispatch_context: None,
+            dispatch_outcomes: Vec::new(),
+            auto_dispatch_settings: Default::default(),
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,

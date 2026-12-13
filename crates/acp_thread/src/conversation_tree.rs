@@ -170,6 +170,19 @@ impl ConversationTree {
         self.active
     }
 
+    /// The active transcript includes the segments of all ancestors, not just
+    /// the leaf. A sibling may have entries with the same client message IDs.
+    pub fn node_for_entry(&self, mut index: usize) -> Option<ConversationNodeId> {
+        for id in self.path_to(self.active) {
+            let count = self.entry_count(id);
+            if index < count {
+                return Some(id);
+            }
+            index -= count;
+        }
+        None
+    }
+
     pub(crate) fn node(&self, id: ConversationNodeId) -> Option<&ConversationNode> {
         self.nodes.get(&id)
     }
@@ -869,10 +882,12 @@ mod tests {
         tree.materialize(first, &mut entries)
             .expect("materialized first branch");
         assert_eq!(entry_ids(&entries), vec!["a1"]);
+        assert_eq!(tree.node_for_entry(0), Some(first));
 
         tree.materialize(second, &mut entries)
             .expect("returned to second branch");
         assert_eq!(entry_ids(&entries), vec!["b1"]);
+        assert_eq!(tree.node_for_entry(0), Some(second));
     }
 
     #[test]
@@ -902,6 +917,9 @@ mod tests {
         tree.materialize(second, &mut entries)
             .expect("archived branch is still addressable");
         assert_eq!(entry_ids(&entries), vec!["a1", "b1"]);
+        assert_eq!(tree.node_for_entry(0), Some(first));
+        assert_eq!(tree.node_for_entry(1), Some(second));
+        assert_eq!(tree.node_for_entry(2), None);
     }
 
     #[test]

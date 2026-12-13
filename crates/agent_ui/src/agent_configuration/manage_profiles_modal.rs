@@ -380,7 +380,7 @@ impl ManageProfilesModal {
                 // behind an inactive feature flag are silently dropped before
                 // they reach the model (#56778).
                 supported_by_provider
-                    && *name != "submit_review"
+                    && *name != "submit_dispatch"
                     && agent::tool_feature_flag_enabled(name, cx)
             })
             .map(Arc::from)

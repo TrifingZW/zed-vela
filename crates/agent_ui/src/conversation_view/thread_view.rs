@@ -54,7 +54,6 @@ use url::Url;
 use util::markdown::source_position_from_fragment;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME, notifications::NotifyTaskExt as _};
 
-use super::auto_review_ui::review_meta;
 use super::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
 };
@@ -785,6 +784,9 @@ pub struct ThreadView {
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
     pub message_queue: MessageQueue,
+    queued_developer_input: Option<acp_thread::QueuedDeveloperInput>,
+    resolving_queued_input: Option<gpui::EntityId>,
+    preparing_queued_messages: HashSet<QueueEntryId>,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
@@ -801,8 +803,8 @@ pub struct ThreadView {
     submission_reveal_tasks: HashMap<SubmissionId, Task<()>>,
     pub _subscriptions: Vec<Subscription>,
     pub message_editor: Entity<MessageEditor>,
-    pub(crate) auto_review_prompt_editor: Entity<Editor>,
-    pub(crate) auto_review_prompt_initialized: bool,
+    pub(crate) auto_dispatch_prompt_editor: Entity<Editor>,
+    pub(crate) auto_dispatch_prompt_initialized: bool,
 
     pub add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1138,10 +1140,14 @@ impl ThreadView {
             editor
         });
 
-        let auto_review_prompt_editor = cx.new(|cx| {
+        let auto_dispatch_prompt_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 5, window, cx);
             editor.set_show_gutter(false, cx);
-            editor.set_placeholder_text("Instructions for the review agent (optional)", window, cx);
+            editor.set_placeholder_text(
+                "Instructions for the Dispatch Agent (optional)",
+                window,
+                cx,
+            );
             editor
         });
 
@@ -1235,11 +1241,11 @@ impl ThreadView {
             Self::handle_message_editor_event,
         ));
         subscriptions.push(cx.subscribe_in(
-            &auto_review_prompt_editor,
+            &auto_dispatch_prompt_editor,
             window,
             |this: &mut Self, _, event: &EditorEvent, _, cx| {
                 if matches!(event, EditorEvent::Edited { .. }) {
-                    this.persist_auto_review_prompt(cx);
+                    this.persist_auto_dispatch_prompt(cx);
                 }
             },
         ));
@@ -1287,6 +1293,17 @@ impl ThreadView {
             // usable model
             if let Some(native_thread) = native_connection.thread(thread.read(cx).session_id(), cx)
             {
+                let steering_thread = native_thread.downgrade();
+                cx.on_release(move |this, cx| {
+                    if this.message_queue.front_wants_steer()
+                        && let Some(thread) = steering_thread.upgrade()
+                    {
+                        thread.update(cx, |thread, _| thread.set_end_turn_at_next_boundary(false));
+                    }
+                })
+                .detach();
+                // Invalidating a paused target can change only the runtime, not its card.
+                subscriptions.push(cx.observe(&native_connection.0, |_, _, cx| cx.notify()));
                 subscriptions.push(cx.subscribe_in(
                     &native_thread,
                     window,
@@ -1302,7 +1319,7 @@ impl ThreadView {
                     },
                 ));
                 // The thread-only indicator follows the thread's mark, and
-                // review cards can change an existing entry's height.
+                // dispatch cards can change an existing entry's height.
                 subscriptions.push(cx.observe(&native_thread, |this, _, cx| {
                     this.list_state
                         .remeasure_items(0..this.list_state.item_count());
@@ -1408,6 +1425,9 @@ impl ThreadView {
             should_be_following: false,
             editing_message: None,
             message_queue: MessageQueue::default(),
+            queued_developer_input: None,
+            resolving_queued_input: None,
+            preparing_queued_messages: HashSet::default(),
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
@@ -1422,8 +1442,8 @@ impl ThreadView {
             revealed_unsettled_submissions,
             submission_reveal_tasks: HashMap::default(),
             message_editor,
-            auto_review_prompt_editor,
-            auto_review_prompt_initialized: false,
+            auto_dispatch_prompt_editor,
+            auto_dispatch_prompt_initialized: false,
 
             add_context_menu_handle: PopoverMenuHandle::default(),
             thinking_effort_menu_handle: PopoverMenuHandle::default(),
@@ -1648,7 +1668,8 @@ impl ThreadView {
         else {
             return false;
         };
-        thread.can_rewind_to(message.client_id.as_ref(), cx)
+        !message.author.is_dispatcher()
+            && thread.can_rewind_to(message.client_id.as_ref(), cx)
             && !message.content.source_blocks().is_empty()
             && message
                 .content
@@ -2308,6 +2329,9 @@ impl ThreadView {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.thread.read(cx).is_dispatch_session() {
+            return;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -2513,6 +2537,25 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_content_inner(contents_task, is_native_command, None, window, cx);
+    }
+
+    fn send_content_inner(
+        &mut self,
+        contents_task: Task<
+            anyhow::Result<Option<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>>,
+        >,
+        is_native_command: bool,
+        queued_id: Option<QueueEntryId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thread.read(cx).is_dispatch_session() {
+            if let Some(id) = queued_id {
+                self.finish_queued_preparation(id, cx);
+            }
+            return;
+        }
         let session_id = self.thread.read(cx).session_id().clone();
         let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
         let agent_telemetry_id = self.thread.read(cx).connection().telemetry_id();
@@ -2524,8 +2567,14 @@ impl ThreadView {
         let model_id = self.current_model_id(cx);
         let mode_id = self.current_mode_id(cx);
         let guard = cx.new(|_| ());
-        cx.observe_release(&guard, |this, _guard, cx| {
-            this.is_loading_contents = false;
+        cx.observe_release(&guard, move |this, _guard, cx| {
+            if let Some(id) = queued_id
+                && !this.finish_queued_preparation(id, cx)
+            {
+                // A cancelled preparation must not clear a newer loading indicator.
+                return;
+            }
+            this.is_loading_contents = !this.preparing_queued_messages.is_empty();
             cx.notify();
         })
         .detach();
@@ -2536,6 +2585,11 @@ impl ThreadView {
             let Some((contents, tracked_buffers)) = contents_task.await? else {
                 return Ok(());
             };
+            if let Some(id) = queued_id
+                && !this.read_with(cx, |this, _| this.preparing_queued_messages.contains(&id))?
+            {
+                return Ok(());
+            }
 
             let uses_reported_activity =
                 thread.read_with(cx, |thread, _| thread.uses_reported_activity())?;
@@ -2606,8 +2660,6 @@ impl ThreadView {
                         action_log.buffer_read(buffer, cx)
                     }
                 });
-                drop(guard);
-
                 telemetry::event!(
                     "Agent Message Sent",
                     agent = agent_telemetry_id,
@@ -2618,11 +2670,15 @@ impl ThreadView {
                     side = side
                 );
 
-                if is_native_command {
+                let submission = if is_native_command {
                     thread.send_command(contents, cx)
                 } else {
                     thread.send(contents, cx)
-                }
+                };
+                // Native submission reserves developer priority synchronously, before
+                // its receipt is polled. Do not hold the queue for the next turn.
+                drop(guard);
+                submission
             })?;
             let submission_id = send.id;
 
@@ -2685,6 +2741,9 @@ impl ThreadView {
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.thread.read(cx).is_dispatch_session() {
+            return;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -2861,6 +2920,7 @@ impl ThreadView {
         self.thread_retry_status.take();
         self.thread_error.take();
         self.message_queue.pause();
+        self.cancel_queued_preparations(cx);
         self._cancel_task = Some(self.cancel_thread(&self.thread, cx));
         self.sync_generating_indicator(cx);
         cx.notify();
@@ -2887,6 +2947,7 @@ impl ThreadView {
     /// a stale error, retry banner, or in-flight submission left over from the
     /// branch just left can't act on the branch now being shown.
     pub(super) fn reset_for_transcript_switch(&mut self, cx: &mut Context<Self>) {
+        self.cancel_queued_preparations(cx);
         self.thread_error.take();
         self.thread_error_markdown = None;
         self.thread_retry_status = None;
@@ -3063,6 +3124,22 @@ impl ThreadView {
             return;
         }
 
+        // Mention resolution can outlive the generating turn. Reserve priority now,
+        // before the queue owns the content, without requesting a steering boundary.
+        let resolution = self.as_native_connection(cx).map(|_| {
+            let guard = cx.new(|_| ());
+            let id = guard.entity_id();
+            self.resolving_queued_input = Some(id);
+            self.sync_queued_developer_input(cx);
+            cx.observe_release(&guard, move |this, _, cx| {
+                if this.resolving_queued_input == Some(id) {
+                    this.resolving_queued_input = None;
+                    this.sync_queued_developer_input(cx);
+                }
+            })
+            .detach();
+            (guard, self.thread.read(cx).activity_generation())
+        });
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         cx.spawn_in(window, async move |this, cx| {
@@ -3073,10 +3150,28 @@ impl ThreadView {
             }
 
             this.update_in(cx, |this, window, cx| {
+                if let Some((guard, _)) = &resolution
+                    && this.resolving_queued_input != Some(guard.entity_id())
+                {
+                    return;
+                }
+                let first = this.message_queue.is_empty();
                 this.add_to_queue(content, tracked_buffers, window, cx);
                 message_editor.update(cx, |message_editor, cx| {
                     message_editor.clear(window, cx);
                 });
+                // If the idle notification already ran with an empty queue, there
+                // will be no further notification to pick up this first message.
+                let thread = this.thread.read(cx);
+                if first
+                    && let Some((_, generation)) = resolution
+                    && generation == thread.activity_generation()
+                    && !thread.has_unsettled_submissions()
+                    && matches!(thread.foreground_state(), Some(acp_v2::StateUpdate::Idle(idle))
+                        if idle.stop_reason == Some(acp_v2::StopReason::EndTurn))
+                {
+                    this.send_queued_message_after_generation_stopped(false, window, cx);
+                }
             })?;
             Ok(())
         })
@@ -3220,7 +3315,36 @@ impl ThreadView {
         cx.notify();
     }
 
-    pub fn sync_queue_flag_to_native_thread(&self, cx: &mut Context<Self>) {
+    fn sync_queued_developer_input(&mut self, cx: &mut Context<Self>) {
+        let pending = self.resolving_queued_input.is_some()
+            || !self.message_queue.is_empty()
+            || !self.preparing_queued_messages.is_empty();
+        if pending != self.queued_developer_input.is_some() {
+            self.queued_developer_input =
+                pending.then(|| self.thread.read(cx).reserve_queued_developer_input());
+            cx.notify();
+        }
+    }
+
+    fn finish_queued_preparation(&mut self, id: QueueEntryId, cx: &mut Context<Self>) -> bool {
+        if !self.preparing_queued_messages.remove(&id) {
+            return false;
+        }
+        self.sync_queued_developer_input(cx);
+        true
+    }
+
+    fn cancel_queued_preparations(&mut self, cx: &mut Context<Self>) {
+        self.resolving_queued_input = None;
+        if !self.preparing_queued_messages.is_empty() {
+            self.preparing_queued_messages.clear();
+            self.is_loading_contents = false;
+        }
+        self.sync_queued_developer_input(cx);
+    }
+
+    pub fn sync_queue_flag_to_native_thread(&mut self, cx: &mut Context<Self>) {
+        self.sync_queued_developer_input(cx);
         if let Some(native_thread) = self.as_native_thread(cx) {
             // By default queued messages wait for the turn to fully complete.
             // Only a "steering" front message ends the turn at the next boundary.
@@ -3303,6 +3427,10 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The last entry has left the FIFO, but cancellation and content preparation
+        // can yield before the native agent sees the submission.
+        let id = entry.id;
+        self.preparing_queued_messages.insert(id);
         self.sync_queue_flag_to_native_thread(cx);
 
         cx.emit(AcpThreadViewEvent::Interacted);
@@ -3336,7 +3464,11 @@ impl ThreadView {
 
         let should_be_following = self.should_be_following;
         let contents_task = cx.spawn_in(window, async move |this, cx| {
-            if let Err(error) = cancelled.await {
+            let result = cancelled.await;
+            if !this.read_with(cx, |this, _| this.preparing_queued_messages.contains(&id))? {
+                return Ok(None);
+            }
+            if let Err(error) = result {
                 this.update(cx, |this, cx| {
                     this.message_queue.restore_after_failed_send(entry);
                     this.sync_queue_flag_to_native_thread(cx);
@@ -3356,7 +3488,7 @@ impl ThreadView {
             Ok(Some((entry.content, entry.tracked_buffers)))
         });
 
-        self.send_content(contents_task, is_native_command, window, cx);
+        self.send_content_inner(contents_task, is_native_command, Some(id), window, cx);
     }
 
     pub fn move_queued_message_to_main_editor(
@@ -5070,6 +5202,7 @@ impl ThreadView {
     }
 
     fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        self.resolving_queued_input = None;
         self.message_queue.clear();
         self.sync_queue_flag_to_native_thread(cx);
         cx.notify();
@@ -5781,7 +5914,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.thread.read(cx).is_review_session() {
+        if self.thread.read(cx).is_dispatch_session() {
             return Empty.into_any_element();
         }
         if self.is_subagent() {
@@ -5865,7 +5998,7 @@ impl ThreadView {
                     .flex_grow_0()
                     .justify_between()
                     .gap_2()
-                    .child(self.render_auto_review_prompt(window, cx))
+                    .child(self.render_auto_dispatch_prompt(window, cx))
                     .child(
                         v_flex()
                             .relative()
@@ -5922,7 +6055,7 @@ impl ThreadView {
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
                                     .child(self.render_follow_toggle(cx))
-                                    .child(self.render_auto_review_toggle(cx))
+                                    .child(self.render_auto_dispatch_toggle(cx))
                                     .map(|this| match &self.config_options_view {
                                         Some(config_view) => this
                                             .children(config_view.read(cx).response_controls(cx)),
@@ -6028,7 +6161,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.thread.read(cx).is_review_session() {
+        if self.thread.read(cx).is_dispatch_session() {
             return Empty.into_any_element();
         }
         // Use the same horizontal inset as a user message bubble so the card's
@@ -7944,8 +8077,8 @@ impl ThreadView {
                 if message.content.source_blocks().is_empty() {
                     return Empty.into_any_element();
                 }
-                if let Some(meta) = review_meta(message) {
-                    return self.render_reviewer_message(entry_ix, message, &meta, window, cx);
+                if let acp_thread::UserMessageAuthor::Dispatcher(meta) = &message.author {
+                    return self.render_dispatcher_message(entry_ix, message, meta, window, cx);
                 }
                 let Some(editor) = self
                     .entry_view_state
@@ -8309,7 +8442,7 @@ impl ThreadView {
         let primary = v_flex()
             .w_full()
             .child(primary)
-            .child(self.render_review_cards(entry_ix, window, cx))
+            .child(self.render_dispatch_cards(entry_ix, cx))
             .into_any_element();
 
         let thread = self.thread.clone();
@@ -14853,7 +14986,7 @@ impl Render for ThreadView {
             )
             .child(conversation)
             .children(self.render_multi_root_callout(cx))
-            .children(if self.thread.read(cx).is_review_session() {
+            .children(if self.thread.read(cx).is_dispatch_session() {
                 None
             } else {
                 match presentation {
@@ -15331,6 +15464,12 @@ mod tests {
             (None, false, None),
             (Some(" \t\n"), false, None),
             (Some("read_file"), false, Some("Tool: read_file")),
+            (
+                Some("submit_dispatch"),
+                false,
+                Some("Tool: submit_dispatch"),
+            ),
+            (Some("submit_review"), false, Some("Tool: submit_review")),
             (
                 Some("  mcp__server__**read_file**<raw>  "),
                 false,

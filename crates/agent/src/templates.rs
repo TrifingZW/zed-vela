@@ -69,10 +69,10 @@ impl Template for SystemPromptTemplate<'_> {
     const TEMPLATE_NAME: &'static str = "system_prompt.hbs";
 }
 
-/// Prompt for the independent review agent. It deliberately omits the coding-agent
+/// Prompt for the independent Dispatch Agent. It deliberately omits the coding-agent
 /// role, tool-use policy, and skills sections used by `system_prompt.hbs`.
 #[derive(Serialize)]
-pub struct ReviewSystemPromptTemplate<'a> {
+pub struct DispatchSystemPromptTemplate<'a> {
     #[serde(flatten)]
     pub project: &'a prompt_store::ProjectContext,
     pub verification_tools: Vec<SharedString>,
@@ -81,8 +81,8 @@ pub struct ReviewSystemPromptTemplate<'a> {
     pub user_agents_md: Option<SharedString>,
 }
 
-impl Template for ReviewSystemPromptTemplate<'_> {
-    const TEMPLATE_NAME: &'static str = "review_system_prompt.hbs";
+impl Template for DispatchSystemPromptTemplate<'_> {
+    const TEMPLATE_NAME: &'static str = "dispatch_system_prompt.hbs";
 }
 
 /// Handlebars helper for checking if an item is in a list
@@ -115,26 +115,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_review_prompt_template() {
+    fn test_dispatch_prompt_template() {
         let project = prompt_store::ProjectContext::default();
-        let template = ReviewSystemPromptTemplate {
+        let template = DispatchSystemPromptTemplate {
             project: &project,
             verification_tools: vec!["read_file".into()],
-            model_name: Some("review-model".to_string()),
+            model_name: Some("dispatch-model".to_string()),
             date: "2026-01-01".to_string(),
             user_agents_md: None,
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
-        assert!(rendered.contains("independent review agent"));
-        assert!(rendered.contains("submit_review"));
+        assert!(rendered.contains("independent Dispatch Agent"));
+        assert!(rendered.contains("initial user message"));
+        assert!(rendered.contains("Dispatch Brief"));
+        assert!(rendered.contains("authorized endpoint"));
+        assert!(rendered.contains("deferred verification"));
+        assert!(rendered.contains("read-only tools"));
+        assert!(rendered.contains("at most once per round"));
+        for decision in ["continue", "complete", "needs_user", "blocked"] {
+            assert!(rendered.contains(decision));
+        }
+        assert!(rendered.contains("submit_dispatch"));
         assert!(rendered.contains("read_file"));
     }
 
     #[test]
-    fn test_review_prompt_without_verification_tools() {
+    fn test_dispatch_prompt_without_verification_tools() {
         let project = prompt_store::ProjectContext::default();
-        let template = ReviewSystemPromptTemplate {
+        let template = DispatchSystemPromptTemplate {
             project: &project,
             verification_tools: Vec::new(),
             model_name: None,
@@ -144,7 +153,8 @@ mod tests {
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
         assert!(rendered.contains("No verification tools are available"));
-        assert!(rendered.contains("submit_review"));
+        assert!(rendered.contains("Use only the supplied evidence"));
+        assert!(rendered.contains("submit_dispatch"));
     }
 
     #[test]

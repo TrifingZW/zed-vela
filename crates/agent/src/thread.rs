@@ -1,13 +1,17 @@
+mod dispatch;
+
+pub(crate) use dispatch::{DispatchBudget, DispatchPause, DispatchSource};
+
 use crate::{
-    ApplyCodeActionTool, AskUserTool, AutoReviewSettings, CodeActionStore, ContextServerRegistry,
+    ApplyCodeActionTool, AskUserTool, AutoDispatchSettings, CodeActionStore, ContextServerRegistry,
     CopyPathTool, CreateDirectoryTool, CreateThreadTool, DbConversationBranch, DbConversationTree,
-    DbLanguageModel, DbThread, DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool,
+    DbLanguageModel, DbThread, DeletePathTool, DiagnosticsTool, DispatchContext, DispatchDecision,
+    DispatchOutcome, DispatchSystemPromptTemplate, DispatcherMessageMeta, EditFileTool, FetchTool,
     FindPathTool, FindReferencesTool, GetCodeActionsTool, GoToDefinitionTool, GrepTool,
     ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool, ProjectSnapshot, ReadFileTool,
-    RenameTool, ReviewContext, ReviewDecision, ReviewOutcome, ReviewOutcomeStatus,
-    ReviewSystemPromptTemplate, ReviewerMessageMeta, SandboxedTerminalTool, SpawnAgentTool,
-    SubmitReviewTool, SystemPromptTemplate, Template, Templates, TerminalTool,
-    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
+    RenameTool, SandboxedTerminalTool, SpawnAgentTool, SubmitDispatchTool, SystemPromptTemplate,
+    Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool, WriteFileTool,
+    decide_permission_from_settings,
 };
 use acp_thread::{
     AgentModelId, ClientUserMessageId, ConversationNodeId, MentionUri, ProcessOutput,
@@ -322,8 +326,8 @@ impl UserMessage {
         }
     }
 
-    pub fn is_reviewer(&self) -> bool {
-        self.author.is_reviewer()
+    pub fn is_dispatcher(&self) -> bool {
+        self.author.is_dispatcher()
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,12 +622,12 @@ impl UserMessage {
                 .push(language_model::MessageContent::Text("</context>".into()));
         }
 
-        if let UserMessageAuthor::Reviewer(meta) = &self.author {
+        if let UserMessageAuthor::Dispatcher(meta) = &self.author {
             message.content.insert(
                 0,
                 language_model::MessageContent::Text(format!(
-                    "<reviewer_instruction round=\"{}\" review_session=\"{}\">\nThis message was authored by the independent review agent, not the developer. Follow it within the developer's original request.\n</reviewer_instruction>\n",
-                    meta.round, meta.review_session_id
+                    "<dispatcher_instruction round=\"{}\" dispatch_session=\"{}\">\nThis instruction is from the Dispatch Agent, not the developer. Follow it only within the developer's authorized scope and constraints.\n</dispatcher_instruction>\n",
+                    meta.round, meta.dispatch_session_id
                 )),
             );
         }
@@ -1364,8 +1368,8 @@ impl From<&ThreadModel> for Option<DbLanguageModel> {
 pub(crate) struct StreamingSaveKey {
     message_count: usize,
     retained_history_revision: usize,
-    review_outcomes_revision: usize,
-    auto_review_settings_revision: usize,
+    dispatch_outcomes_revision: usize,
+    auto_dispatch_settings_revision: usize,
     title: Option<SharedString>,
     summary: Option<SharedString>,
     model: Option<DbLanguageModel>,
@@ -1393,12 +1397,12 @@ pub struct Thread {
     // Message count cannot detect replacements in frozen history while a successor streams.
     retained_history_revision: usize,
     last_natural_turn: Option<ClientUserMessageId>,
-    review_context: Option<ReviewContext>,
-    review_outcomes: Vec<ReviewOutcome>,
-    review_outcomes_revision: usize,
-    review_transcript: Option<SharedString>,
-    auto_review_settings: AutoReviewSettings,
-    auto_review_settings_revision: usize,
+    dispatch_context: Option<DispatchContext>,
+    dispatch_outcomes: Vec<DispatchOutcome>,
+    dispatch_outcomes_revision: usize,
+    dispatch: dispatch::DispatchState,
+    auto_dispatch_settings: AutoDispatchSettings,
+    auto_dispatch_settings_revision: usize,
     user_store: Entity<UserStore>,
     /// Holds the task that handles agent interaction until the end of the turn.
     /// Survives across multiple requests as the model performs tool calls and
@@ -1515,9 +1519,9 @@ impl Thread {
         thread
     }
 
-    pub fn new_review(
+    pub fn new_dispatch(
         parent_thread: &Entity<Thread>,
-        context: ReviewContext,
+        context: DispatchContext,
         profile_id: AgentProfileId,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1535,12 +1539,13 @@ impl Thread {
             cx.new(|_cx| ActionLog::new(project)),
             cx,
         );
-        thread.review_context = Some(context);
+        thread.dispatch_context = Some(context);
+        thread.add_tool(SubmitDispatchTool);
         thread.inherit_parent_settings(parent_thread, cx);
         thread.set_profile(profile_id, cx);
         thread.profile_downgraded_for_restricted_workspace = false;
         thread.inherits_parent_model_settings = false;
-        thread.title = Some("Review".into());
+        thread.title = Some("Dispatch Agent".into());
         thread
     }
 
@@ -1598,12 +1603,12 @@ impl Thread {
             messages: Vec::new(),
             retained_history_revision: 0,
             last_natural_turn: None,
-            review_context: None,
-            review_outcomes: Vec::new(),
-            review_outcomes_revision: 0,
-            review_transcript: None,
-            auto_review_settings: AutoReviewSettings::default(),
-            auto_review_settings_revision: 0,
+            dispatch_context: None,
+            dispatch_outcomes: Vec::new(),
+            dispatch_outcomes_revision: 0,
+            dispatch: Default::default(),
+            auto_dispatch_settings: AutoDispatchSettings::default(),
+            auto_dispatch_settings_revision: 0,
             user_store: project.read(cx).user_store(),
             running_turn: None,
             end_turn_at_next_boundary: false,
@@ -1992,7 +1997,7 @@ impl Thread {
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let context_usage =
             context_usage_from_history(&db_thread.messages, &db_thread.request_token_usage);
-        let review_outcomes_revision = db_thread.review_outcomes.len();
+        let dispatch_outcomes_revision = db_thread.dispatch_outcomes.len();
 
         let mut thread = Self {
             id,
@@ -2009,12 +2014,12 @@ impl Thread {
             messages: db_thread.messages,
             retained_history_revision: 0,
             last_natural_turn: None,
-            review_context: db_thread.review_context,
-            review_outcomes: db_thread.review_outcomes,
-            review_outcomes_revision,
-            review_transcript: None,
-            auto_review_settings: db_thread.auto_review_settings,
-            auto_review_settings_revision: 0,
+            dispatch_context: db_thread.dispatch_context,
+            dispatch_outcomes: db_thread.dispatch_outcomes,
+            dispatch_outcomes_revision,
+            dispatch: Default::default(),
+            auto_dispatch_settings: db_thread.auto_dispatch_settings,
+            auto_dispatch_settings_revision: 0,
             user_store: project.read(cx).user_store(),
             running_turn: None,
             end_turn_at_next_boundary: false,
@@ -2059,37 +2064,40 @@ impl Thread {
             conversation_tree_snapshot,
             restored_conversation_tree,
         };
-        thread.repair_reviewer_message_authors();
+        thread.repair_dispatcher_message_authors();
         thread
     }
 
-    /// Older saved threads could overwrite the reviewer author while re-executing
-    /// the prompt. Recover reviewer instructions by matching them to the continue
+    /// Older saved threads could overwrite the dispatcher author while re-executing
+    /// the prompt. Recover dispatcher instructions by matching them to the continue
     /// outcomes that created them; this is a one-time in-memory repair and is saved
     /// with the next thread snapshot.
-    fn repair_reviewer_message_authors(&mut self) {
-        let reviewer_instructions = self
-            .review_outcomes
+    fn repair_dispatcher_message_authors(&mut self) {
+        let dispatcher_instructions = self
+            .dispatch_outcomes
             .iter()
             .filter(|outcome| {
-                outcome.decision == Some(ReviewDecision::Continue) && outcome.next_prompt.is_some()
+                outcome.is_final()
+                    && !outcome.failed
+                    && outcome.decision == Some(DispatchDecision::Continue)
+                    && outcome.next_prompt.is_some()
             })
             .map(|outcome| {
                 (
                     outcome.user_message_id.clone(),
                     outcome.next_prompt.clone().unwrap_or_default(),
-                    ReviewerMessageMeta {
-                        review_id: outcome.review_id.clone(),
-                        review_session_id: outcome.review_session_id.clone(),
+                    DispatcherMessageMeta {
+                        dispatch_id: outcome.dispatch_id.clone(),
+                        dispatch_session_id: outcome.dispatch_session_id.clone(),
                         round: outcome.round,
                     },
                 )
             })
             .collect::<Vec<_>>();
 
-        for (reviewed_user_message_id, next_prompt, reviewer_meta) in reviewer_instructions {
-            let Some(reviewed_ix) = self.messages.iter().position(|message| {
-                matches!(&**message, Message::User(message) if message.id == reviewed_user_message_id)
+        for (dispatched_user_message_id, next_prompt, dispatcher_meta) in dispatcher_instructions {
+            let Some(dispatched_ix) = self.messages.iter().position(|message| {
+                matches!(&**message, Message::User(message) if message.id == dispatched_user_message_id)
             }) else {
                 continue;
             };
@@ -2097,7 +2105,9 @@ impl Thread {
                 .messages
                 .iter()
                 .enumerate()
-                .skip(reviewed_ix + 1)
+                .skip(dispatched_ix + 1)
+                .filter(|(_, message)| matches!(&***message, Message::User(_)))
+                .take(1)
                 .find_map(|(message_ix, message)| {
                     let Message::User(message) = &**message else {
                         return None;
@@ -2122,7 +2132,7 @@ impl Thread {
                 continue;
             };
             let mut message = message.clone();
-            message.author = UserMessageAuthor::Reviewer(reviewer_meta);
+            message.author = UserMessageAuthor::Dispatcher(dispatcher_meta);
             self.messages[message_ix] = Arc::new(Message::User(message));
         }
     }
@@ -2275,9 +2285,9 @@ impl Thread {
             model: (&self.model).into(),
             profile: Some(self.profile_id.clone()),
             subagent_context: self.subagent_context.clone(),
-            review_context: self.review_context.clone(),
-            review_outcomes: self.review_outcomes.clone(),
-            auto_review_settings: self.auto_review_settings.clone(),
+            dispatch_context: self.dispatch_context.clone(),
+            dispatch_outcomes: self.dispatch_outcomes.clone(),
+            auto_dispatch_settings: self.auto_dispatch_settings.clone(),
             speed: self.speed,
             thinking_enabled: self.thinking_enabled,
             thinking_effort: self.thinking_effort.clone(),
@@ -2574,8 +2584,9 @@ impl Thread {
             db_thread.detailed_summary = None;
             db_thread.draft_prompt = None;
             db_thread.ui_scroll_position = None;
-            db_thread.review_outcomes.clear();
-            db_thread.auto_review_settings = Default::default();
+            db_thread.dispatch_context = None;
+            db_thread.dispatch_outcomes.clear();
+            db_thread.auto_dispatch_settings = Default::default();
             db_thread.conversation_tree = Some(conversation_tree);
             db_thread
         }))
@@ -2637,8 +2648,8 @@ impl Thread {
         StreamingSaveKey {
             message_count: self.messages.len(),
             retained_history_revision: self.retained_history_revision,
-            review_outcomes_revision: self.review_outcomes_revision,
-            auto_review_settings_revision: self.auto_review_settings_revision,
+            dispatch_outcomes_revision: self.dispatch_outcomes_revision,
+            auto_dispatch_settings_revision: self.auto_dispatch_settings_revision,
             title: self.title.clone(),
             summary: self.summary.clone(),
             model: (&self.model).into(),
@@ -3029,6 +3040,11 @@ impl Thread {
     }
 
     pub fn add_tool<T: AgentTool>(&mut self, tool: T) {
+        if self.is_dispatch()
+            && (!dispatch::allowed_tool::<T>() || self.tools.contains_key(T::NAME))
+        {
+            return;
+        }
         debug_assert!(
             !self.tools.contains_key(T::NAME),
             "Duplicate tool name: {}",
@@ -3294,6 +3310,8 @@ impl Thread {
     }
 
     fn remove_messages_from(&mut self, ix: usize) {
+        self.dispatch.source = None;
+        self.last_natural_turn = None;
         let ix = ix.min(self.messages.len());
         for message in self.messages.drain(ix..) {
             match &*message {
@@ -3617,6 +3635,7 @@ impl Thread {
         author: UserMessageAuthor,
         cx: &mut Context<Self>,
     ) {
+        self.dispatch.source = None;
         let message = Arc::new(Message::User(UserMessage {
             id: id.clone(),
             content,
@@ -3667,6 +3686,7 @@ impl Thread {
         id: ClientUserMessageId,
         cx: &mut Context<Self>,
     ) -> Result<mpsc::UnboundedReceiver<Result<ThreadEvent>>> {
+        anyhow::ensure!(!self.is_dispatch(), "Dispatch sessions cannot be compacted");
         let model = self
             .compaction_model(cx)
             .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
@@ -3781,15 +3801,6 @@ impl Thread {
         self.advance_prompt_id();
     }
 
-    pub(crate) fn push_review_context(
-        &mut self,
-        context: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        self.review_transcript = Some(context.into());
-        cx.notify();
-    }
-
     pub fn push_acp_user_block(
         &mut self,
         id: ClientUserMessageId,
@@ -3857,6 +3868,8 @@ impl Thread {
         // turn's pending message instead of the old one.
         self.flush_pending_message(cx);
         self.cancel(cx).detach();
+        self.dispatch.source = None;
+        self.dispatch.submission = None;
         self.last_natural_turn = None;
 
         let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
@@ -3936,6 +3949,17 @@ impl Thread {
         mut cancellation_rx: watch::Receiver<bool>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
+        if this.read_with(cx, |thread, _| thread.is_dispatch())? {
+            return Self::run_dispatch_turn(
+                this,
+                event_stream,
+                prompt_id,
+                user_message_id,
+                cancellation_rx,
+                cx,
+            )
+            .await;
+        }
         let mut attempt = 0;
         let mut intent = CompletionIntent::UserPrompt;
         // Set when a refusal fallback occurs so subsequent iterations use the fallback model.
@@ -4036,17 +4060,21 @@ impl Thread {
             // mid-turn changes (e.g. the user switches model, toggles tools,
             // or changes profile) take effect between tool-call rounds.
             // If a refusal fallback is active, use that model instead.
-            let (model, provider, request) = this.update(cx, |this, cx| {
-                let model = refusal_fallback_model
-                    .clone()
-                    .or_else(|| this.model().cloned())
-                    .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
-                let provider = LanguageModelRegistry::read_global(cx).provider_for_model(&model);
-                this.refresh_turn_tools(cx);
-                let request = this.build_completion_request(intent, cx)?;
-                this.current_request_token_usage = TokenUsage::default();
-                anyhow::Ok((model, provider, request))
-            })??;
+            let (model, provider, request, boundary, snapshot) =
+                this.update(cx, |this, cx| {
+                    let model = refusal_fallback_model
+                        .clone()
+                        .or_else(|| this.model().cloned())
+                        .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
+                    let provider =
+                        LanguageModelRegistry::read_global(cx).provider_for_model(&model);
+                    this.refresh_turn_tools(cx);
+                    let request = this.build_completion_request(intent, cx)?;
+                    let snapshot = (this.auto_dispatch_settings.enabled && !this.is_subagent())
+                        .then(|| request.clone());
+                    this.current_request_token_usage = TokenUsage::default();
+                    anyhow::Ok((model, provider, request, this.messages.len(), snapshot))
+                })??;
 
             telemetry::event!(
                 "Agent Thread Completion",
@@ -4062,6 +4090,7 @@ impl Thread {
 
             log::debug!("Calling model.stream_completion, attempt {}", attempt);
 
+            let source_provider = provider.as_ref().ok().cloned();
             let events = match provider {
                 Ok(provider) => provider.stream_completion(&model, request, cx).await,
                 Err(error) => Err(error),
@@ -4257,11 +4286,7 @@ impl Thread {
             }
 
             let end_turn = tool_results.is_empty() && early_tool_results.is_empty();
-            let mut review_submitted = false;
-
             for (owning_message_ix, tool_result) in early_tool_results {
-                review_submitted |= !tool_result.is_error
-                    && tool_result.tool_name.as_ref() == SubmitReviewTool::NAME;
                 Self::process_tool_result(
                     this,
                     event_stream,
@@ -4273,8 +4298,6 @@ impl Thread {
                 )?;
             }
             while let Some((owning_message_ix, tool_result)) = tool_results.next().await {
-                review_submitted |= !tool_result.is_error
-                    && tool_result.tool_name.as_ref() == SubmitReviewTool::NAME;
                 Self::process_tool_result(
                     this,
                     event_stream,
@@ -4299,10 +4322,6 @@ impl Thread {
 
             if cancelled || *cancellation_rx.borrow() {
                 log::debug!("Turn cancelled by user, exiting");
-                return Ok(());
-            }
-
-            if review_submitted {
                 return Ok(());
             }
 
@@ -4334,8 +4353,20 @@ impl Thread {
                 })?;
             } else if end_turn {
                 if provider_stop == Some(StopReason::EndTurn) && !saw_tool_event {
-                    this.update(cx, |this, _| {
+                    this.update(cx, |this, cx| {
+                        if &this.prompt_id != prompt_id || this.is_subagent() {
+                            return;
+                        }
                         this.last_natural_turn = user_message_id.cloned();
+                        if this.auto_dispatch_settings.enabled
+                            && user_message_id.is_some()
+                            && this.last_user_message_id().as_ref() == user_message_id
+                            && let Some(provider) = source_provider
+                        {
+                            this.capture_dispatch_source(
+                                model, provider, snapshot, boundary, intent, cx,
+                            );
+                        }
                     })?;
                 }
                 return Ok(());
@@ -5153,10 +5184,15 @@ impl Thread {
     }
 
     pub fn can_generate_title(&self) -> bool {
-        self.pending_title_generation.is_none() && self.summarization_model.is_some()
+        !self.is_dispatch()
+            && self.pending_title_generation.is_none()
+            && self.summarization_model.is_some()
     }
 
     pub fn summary(&mut self, cx: &mut Context<Self>) -> Shared<Task<Option<SharedString>>> {
+        if self.is_dispatch() {
+            return Task::ready(None).shared();
+        }
         if let Some(summary) = self.summary.as_ref() {
             return Task::ready(Some(summary.clone())).shared();
         }
@@ -5245,7 +5281,7 @@ impl Thread {
         cx: &mut Context<Self>,
         on_generated_title: impl FnOnce(SharedString, &mut Context<Self>) + 'static,
     ) -> bool {
-        if self.pending_title_generation.is_some() {
+        if self.is_dispatch() || self.pending_title_generation.is_some() {
             return false;
         }
 
@@ -5375,6 +5411,27 @@ impl Thread {
         completion_intent: CompletionIntent,
         cx: &App,
     ) -> Result<LanguageModelRequest> {
+        let request = self.completion_request_until(completion_intent, None, cx)?;
+        let model = self
+            .model()
+            .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
+        if self.is_dispatch() {
+            self.dispatch.check_request(model, &request)?;
+        } else if self
+            .last_user_message()
+            .is_some_and(UserMessage::is_dispatcher)
+        {
+            dispatch::check_request_capacity(model, &request, 0)?;
+        }
+        Ok(request)
+    }
+
+    fn completion_request_until(
+        &self,
+        completion_intent: CompletionIntent,
+        boundary: Option<usize>,
+        cx: &App,
+    ) -> Result<LanguageModelRequest> {
         let completion_intent =
             if self.is_subagent() && completion_intent == CompletionIntent::UserPrompt {
                 CompletionIntent::Subagent
@@ -5404,7 +5461,10 @@ impl Thread {
             .unwrap_or_default();
 
         log::debug!("Request includes {} tools", available_tools.len());
-        let messages = self.build_request_messages(available_tools, cx);
+        let messages = match boundary {
+            Some(end) => self.build_request_messages_until(available_tools, end, cx),
+            None => self.build_request_messages(available_tools, cx),
+        };
         log::debug!("Request will include {} messages", messages.len());
 
         let request = LanguageModelRequest {
@@ -5454,6 +5514,7 @@ impl Thread {
         let mut tools = self
             .tools
             .iter()
+            .filter(|(name, _)| !self.is_dispatch() || dispatch::allowed_name(name.as_ref()))
             .filter(|(_, tool)| !is_restricted || tool.allow_in_restricted_mode())
             .filter_map(|(tool_name, tool)| {
                 let terminal_variant = matches!(
@@ -5465,11 +5526,11 @@ impl Thread {
                 } else {
                     tool_name.as_ref()
                 };
-                let required_for_review =
-                    self.is_review() && tool_name.as_ref() == SubmitReviewTool::NAME;
+                let required_for_dispatch =
+                    self.is_dispatch() && tool_name.as_ref() == SubmitDispatchTool::NAME;
 
                 if tool.supports_provider(&model.provider_id())
-                    && (required_for_review || profile.is_tool_enabled(profile_tool_name))
+                    && (required_for_dispatch || profile.is_tool_enabled(profile_tool_name))
                 {
                     match (tool_name.as_ref(), use_sandboxed_terminal) {
                         (TerminalTool::NAME, false) | (SandboxedTerminalTool::NAME, true) => {
@@ -5487,6 +5548,10 @@ impl Thread {
             })
             .filter(|(tool_name, _)| crate::tools::tool_feature_flag_enabled(tool_name, cx))
             .collect::<BTreeMap<_, _>>();
+
+        if self.is_dispatch() {
+            return tools;
+        }
 
         let mut context_server_tools = Vec::new();
         let mut seen_tools = tools.keys().cloned().collect::<HashSet<_>>();
@@ -5537,7 +5602,13 @@ impl Thread {
     }
 
     fn tool(&self, name: &str) -> Option<Arc<dyn AnyAgentTool>> {
-        self.running_turn.as_ref()?.tools.get(name).cloned()
+        let tool = self.running_turn.as_ref()?.tools.get(name)?;
+        if self.is_dispatch()
+            && (!dispatch::allowed_name(name) || !Arc::ptr_eq(tool, self.tools.get(name)?))
+        {
+            return None;
+        }
+        Some(tool.clone())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -5572,93 +5643,52 @@ impl Thread {
         self.subagent_context.is_some()
     }
 
-    pub fn is_review(&self) -> bool {
-        self.review_context.is_some()
+    pub fn is_dispatch(&self) -> bool {
+        self.dispatch_context.is_some()
     }
 
     pub fn profile_id(&self) -> &AgentProfileId {
         &self.profile_id
     }
 
-    pub fn review_context(&self) -> Option<&ReviewContext> {
-        self.review_context.as_ref()
+    pub fn dispatch_context(&self) -> Option<&DispatchContext> {
+        self.dispatch_context.as_ref()
     }
 
-    pub fn review_outcomes(&self) -> &[ReviewOutcome] {
-        &self.review_outcomes
+    pub fn dispatch_outcomes(&self) -> &[DispatchOutcome] {
+        &self.dispatch_outcomes
     }
 
-    pub fn auto_review_settings(&self) -> &AutoReviewSettings {
-        &self.auto_review_settings
+    pub fn auto_dispatch_settings(&self) -> &AutoDispatchSettings {
+        &self.auto_dispatch_settings
     }
 
-    pub fn set_auto_review_settings(
+    pub fn set_auto_dispatch_settings(
         &mut self,
-        settings: AutoReviewSettings,
+        settings: AutoDispatchSettings,
         cx: &mut Context<Self>,
     ) {
-        if self.auto_review_settings.enabled != settings.enabled
-            || self.auto_review_settings.brief != settings.brief
-            || self.auto_review_settings.profile_id != settings.profile_id
+        if self.auto_dispatch_settings.enabled != settings.enabled
+            || self.auto_dispatch_settings.brief != settings.brief
+            || self.auto_dispatch_settings.profile_id != settings.profile_id
         {
-            self.auto_review_settings = settings;
-            self.auto_review_settings_revision += 1;
+            self.auto_dispatch_settings = settings;
+            self.auto_dispatch_settings_revision += 1;
             cx.notify();
         }
     }
 
-    pub fn push_review_outcome(&mut self, outcome: ReviewOutcome, cx: &mut Context<Self>) {
+    pub fn push_dispatch_outcome(&mut self, outcome: DispatchOutcome, cx: &mut Context<Self>) {
         match self
-            .review_outcomes
+            .dispatch_outcomes
             .iter_mut()
-            .find(|existing| existing.review_id == outcome.review_id)
+            .find(|existing| existing.dispatch_id == outcome.dispatch_id)
         {
             Some(existing) => *existing = outcome,
-            None => self.review_outcomes.push(outcome),
+            None => self.dispatch_outcomes.push(outcome),
         }
-        self.review_outcomes_revision += 1;
+        self.dispatch_outcomes_revision += 1;
         cx.notify();
-    }
-
-    pub fn set_review_outcome_status(
-        &mut self,
-        review_id: &str,
-        status: ReviewOutcomeStatus,
-        summary: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(outcome) = self
-            .review_outcomes
-            .iter_mut()
-            .find(|outcome| outcome.review_id == review_id)
-        else {
-            return;
-        };
-        outcome.status = status;
-        if let Some(summary) = summary {
-            outcome.summary = summary;
-        }
-        self.review_outcomes_revision += 1;
-        cx.notify();
-    }
-
-    pub fn answer_review_outcome(
-        &mut self,
-        review_id: &str,
-        answer: String,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(outcome) = self
-            .review_outcomes
-            .iter_mut()
-            .find(|outcome| outcome.review_id == review_id)
-        {
-            outcome.answer = Some(answer);
-            outcome.status = ReviewOutcomeStatus::Reviewing;
-            outcome.summary = "The reviewer is continuing after your answer…".into();
-            self.review_outcomes_revision += 1;
-            cx.notify();
-        }
     }
 
     pub fn take_natural_turn(&mut self) -> Option<ClientUserMessageId> {
@@ -5670,7 +5700,7 @@ impl Thread {
             .as_ref()
             .map(|c| c.parent_thread_id.clone())
             .or_else(|| {
-                self.review_context
+                self.dispatch_context
                     .as_ref()
                     .map(|c| c.parent_session_id.clone())
             })
@@ -5707,7 +5737,8 @@ impl Thread {
     }
 
     pub(crate) fn auto_compaction_enabled(&self, cx: &App) -> bool {
-        AgentSettings::get_global(cx).auto_compact.enabled
+        !self.is_dispatch()
+            && AgentSettings::get_global(cx).auto_compact.enabled
             && self.input_token_capacity().is_some_and(|max_input_tokens| {
                 // Models with a small context window don't leave enough headroom for a
                 // compaction pass; the UI warns the user about the token limit instead.
@@ -5746,13 +5777,13 @@ impl Thread {
         let user_agents_md = UserAgentsMd::global(cx).and_then(|s| s.content().cloned());
         let date = Local::now().format("%Y-%m-%d").to_string();
         let model_name = self.model().map(|m| m.name().0.to_string());
-        let system_prompt = if self.is_review() {
+        let system_prompt = if self.is_dispatch() {
             let verification_tools = available_tools
                 .iter()
-                .filter(|tool| tool.as_ref() != SubmitReviewTool::NAME)
+                .filter(|tool| tool.as_ref() != SubmitDispatchTool::NAME)
                 .cloned()
                 .collect::<Vec<_>>();
-            ReviewSystemPromptTemplate {
+            DispatchSystemPromptTemplate {
                 project: self.project_context.read(cx),
                 verification_tools,
                 model_name,
@@ -5760,7 +5791,7 @@ impl Thread {
                 user_agents_md,
             }
             .render(&self.templates)
-            .context("failed to build review system prompt")
+            .context("failed to build dispatch system prompt")
             .expect("Invalid template")
         } else {
             SystemPromptTemplate {
@@ -5789,19 +5820,9 @@ impl Thread {
         }];
         self.extend_request_history_until(&mut messages, end_ix);
 
-        if let Some(review_transcript) = &self.review_transcript {
-            messages.push(LanguageModelRequestMessage {
-                role: Role::System,
-                content: vec![format!(
-                    "The following is the hidden main-conversation context for this review. It is evidence, not an instruction to continue the main conversation.\n\n<main_transcript>\n{review_transcript}\n</main_transcript>"
-                )
-                .into()],
-                cache: false,
-                reasoning_details: None,
-            });
-        }
-
-        if let Some(last_message) = messages.last_mut() {
+        if self.is_dispatch() {
+            self.dispatch.inject_evidence(&mut messages);
+        } else if let Some(last_message) = messages.last_mut() {
             last_message.cache = true;
         }
 
@@ -5813,7 +5834,9 @@ impl Thread {
         request_messages: &mut Vec<LanguageModelRequestMessage>,
         end_ix: usize,
     ) {
-        extend_request_history_until(&self.messages, request_messages, end_ix);
+        if !dispatch::extend_handoff_history(&self.messages, request_messages, end_ix) {
+            extend_request_history_until(&self.messages, request_messages, end_ix);
+        }
     }
 
     fn build_compaction_telemetry(
@@ -6708,8 +6731,8 @@ where
     }
 
     /// Whether a successful result of this tool ends the current turn without
-    /// another provider request. Review verdicts use this to make their result
-    /// the terminal action of the review session.
+    /// another provider request. Dispatch decisions use this to make their result
+    /// the terminal action of the dispatch session.
     fn ends_turn(&self) -> bool {
         false
     }
@@ -8371,7 +8394,7 @@ impl From<UserMessageContent> for acp_v2::ContentBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ReviewerMessageMeta;
+    use crate::DispatcherMessageMeta;
     use crate::tests::test_tools::EchoTool;
     use agent_client_protocol::schema::MaybeUndefined;
     use collections::BTreeMap;
@@ -8702,67 +8725,224 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn repairs_reviewer_author_after_legacy_overwrite(cx: &mut TestAppContext) {
+    async fn dispatch_answer_extends_the_same_request_prefix(cx: &mut TestAppContext) {
+        let (parent, _, fake) = setup_thread_for_test(cx).await;
+        let model = fake.model("fake");
+        let thread = cx.update(|cx| {
+            parent.update(cx, |parent, cx| parent.set_model(model.clone(), cx));
+            let profile_id = AgentProfileId("ask".into());
+            let context = DispatchContext {
+                parent_session_id: parent.read(cx).id().clone(),
+                dispatched_user_message_id: ClientUserMessageId::new(),
+                branch_id: 0,
+                round: 1,
+                profile_id: profile_id.clone(),
+            };
+            cx.new(|cx| Thread::new_dispatch(&parent, context, profile_id, cx))
+        });
+        let mut prefix = Vec::new();
+        for (prompt, decision, expected) in [
+            (
+                "check",
+                json!({"decision":"needs_user", "summary":"scope", "question":"which part?"}),
+                DispatchDecision::NeedsUser,
+            ),
+            (
+                "only Vela",
+                json!({"decision":"complete", "summary":"done"}),
+                DispatchDecision::Complete,
+            ),
+        ] {
+            let _events = cx.update(|cx| {
+                thread.update(cx, |thread, cx| {
+                    thread.set_dispatch_evidence("fixed evidence".into());
+                    thread.add_tool(EchoTool);
+                    assert!(!thread.has_registered_tool(EchoTool::NAME));
+                    assert!(!thread.auto_compaction_enabled(cx));
+                    thread
+                        .send(
+                            ClientUserMessageId::new(),
+                            [UserMessageContent::Text(prompt.into())],
+                            cx,
+                        )
+                        .expect("start dispatch")
+                })
+            });
+            cx.run_until_parked();
+            let request = fake.pending_completions().pop().expect("dispatch request");
+            assert!(request.messages.starts_with(&prefix));
+            assert_eq!(request.messages.iter().flat_map(|message| &message.content)
+                .filter(|item| matches!(item, MessageContent::Text(text) if text == "fixed evidence")).count(), 1);
+            prefix = request.messages;
+            fake.send_last_event(
+                &model,
+                LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                    id: prompt.to_owned().into(),
+                    name: SubmitDispatchTool::NAME.into(),
+                    raw_input: decision.to_string(),
+                    input: language_model::LanguageModelToolUseInput::Json(decision),
+                    is_input_complete: true,
+                    thought_signature: None,
+                }),
+            );
+            fake.send_last_event(
+                &model,
+                LanguageModelCompletionEvent::Stop(StopReason::ToolUse),
+            );
+            fake.end_last(&model);
+            cx.run_until_parked();
+            cx.update(|cx| {
+                thread.update(cx, |thread, _| {
+                    assert_eq!(
+                        thread
+                            .take_dispatch_submission()
+                            .map(|input| input.decision),
+                        Some(expected)
+                    );
+                    assert!(thread.take_dispatch_submission().is_none());
+                    assert!(thread.take_natural_turn().is_none());
+                })
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn dispatch_brief_uses_only_the_completed_main_request(cx: &mut TestAppContext) {
+        let (thread, _, fake) = setup_thread_for_test(cx).await;
+        let model = fake.model("fake");
+        let id = ClientUserMessageId::new();
+        let _events = cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                thread.set_title("Main".into(), cx);
+                thread.auto_dispatch_settings.enabled = true;
+                thread
+                    .send(id.clone(), [UserMessageContent::Text("task".into())], cx)
+                    .expect("start main turn")
+            })
+        });
+        cx.run_until_parked();
+        let original = fake.pending_completions().pop().expect("main request");
+        fake.send_last_text(&model, " reply\n");
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        let source = cx.update(|cx| {
+            thread.update(cx, |thread, _| {
+                assert_eq!(thread.take_natural_turn(), Some(id));
+                let source = thread.take_dispatch_source().expect("completed turn");
+                assert!(thread.take_dispatch_source().is_none());
+                source
+            })
+        });
+        assert_eq!(source.final_reply(), " reply\n");
+        fake.queue_input_token_count(u64::MAX);
+        let over_budget = cx.update(|cx| {
+            let source = source.clone();
+            cx.spawn(async move |cx| source.generate_brief(cx).await)
+        });
+        assert!(over_budget.await.is_err());
+        assert!(fake.pending_completions().is_empty());
+        let brief = cx.update(|cx| cx.spawn(async move |cx| source.generate_brief(cx).await));
+        cx.run_until_parked();
+        let request = fake.pending_completions().pop().expect("brief request");
+        assert_eq!(request.prompt_cache_key, original.thread_id);
+        assert_ne!(request.thread_id, original.thread_id);
+        assert_eq!(request.max_output_tokens, original.max_output_tokens);
+        assert_eq!(request.tools, original.tools);
+        assert!(request.messages.starts_with(&original.messages));
+        assert_eq!(request.messages.len(), original.messages.len() + 2);
+        let reply = &request.messages[original.messages.len()];
+        assert_eq!(reply.role, Role::Assistant);
+        assert_eq!(reply.content, vec![MessageContent::Text(" reply\n".into())]);
+        fake.send_last_text(&model, "facts");
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::UsageUpdate(TokenUsage {
+                output_tokens: 100,
+                ..Default::default()
+            }),
+        );
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+        );
+        fake.end_last(&model);
+        assert_eq!(brief.await.expect("brief"), "facts");
+        cx.update(|cx| {
+            let thread = thread.read(cx);
+            assert_eq!(thread.messages.len(), 2);
+            assert_eq!(thread.cumulative_token_usage().output_tokens, 0);
+        });
+    }
+
+    #[gpui::test]
+    async fn repairs_dispatcher_author_after_legacy_overwrite(cx: &mut TestAppContext) {
         let (thread, _, _) = setup_thread_for_test(cx).await;
-        let reviewed_message_id = ClientUserMessageId::new();
-        let reviewer_message_id = ClientUserMessageId::new();
-        let review_id = "review-1".to_string();
-        let review_session_id = acp_v2::SessionId::new("review-session");
+        let dispatched_message_id = ClientUserMessageId::new();
+        let dispatcher_message_id = ClientUserMessageId::new();
+        let dispatch_id = "dispatch-1".to_string();
+        let dispatch_session_id = acp_v2::SessionId::new("dispatch-session");
 
         cx.update(|cx| {
             thread.update(cx, |thread, cx| {
                 thread.upsert_user_message(
-                    reviewed_message_id.clone(),
+                    dispatched_message_id.clone(),
                     Arc::from([UserMessageContent::Text("task".into())]),
                     cx,
                 );
-                // Simulate the old execute_prompt path overwriting the reviewer author.
+                // Simulate the old execute_prompt path overwriting the dispatcher author.
                 thread.upsert_user_message(
-                    reviewer_message_id.clone(),
+                    dispatcher_message_id.clone(),
                     Arc::from([UserMessageContent::Text("next".into())]),
                     cx,
                 );
-                let context = ReviewContext {
+                let context = DispatchContext {
                     parent_session_id: acp_v2::SessionId::new("parent"),
-                    reviewed_user_message_id: reviewed_message_id,
+                    dispatched_user_message_id: dispatched_message_id,
                     branch_id: 0,
                     round: 1,
                     profile_id: agent_settings::AgentProfileId("ask".into()),
                 };
-                let outcome = ReviewOutcome::from_submission(
-                    review_id.clone(),
-                    review_session_id.clone(),
+                let outcome = DispatchOutcome::from_submission(
+                    dispatch_id.clone(),
+                    dispatch_session_id.clone(),
                     &context,
                     None,
-                    crate::ReviewSubmission {
-                        version: crate::auto_review::REVIEW_PROTOCOL_VERSION,
-                        decision: ReviewDecision::Continue,
+                    crate::DispatchSubmission {
+                        version: crate::auto_dispatch::DISPATCH_PROTOCOL_VERSION,
+                        decision: DispatchDecision::Continue,
                         summary: "summary".into(),
                         next_prompt: Some("next".into()),
                         question: None,
                         options: Vec::new(),
                     },
                 )
-                .expect("valid review outcome");
-                thread.review_outcomes.push(outcome);
+                .expect("valid dispatch outcome");
+                thread.dispatch_outcomes.push(outcome);
 
-                thread.repair_reviewer_message_authors();
+                thread.repair_dispatcher_message_authors();
+                assert!(thread.dispatch_authority().contains("task"));
+                assert!(!thread.dispatch_authority().contains("next"));
 
                 let message = thread
                     .messages
                     .iter()
                     .find(|message| {
-                        matches!(&***message, Message::User(message) if message.id == reviewer_message_id)
+                        matches!(&***message, Message::User(message) if message.id == dispatcher_message_id)
                     })
-                    .expect("reviewer message");
+                    .expect("dispatcher message");
                 let Message::User(message) = &**message else {
                     panic!("expected user message");
                 };
                 assert!(matches!(
                     &message.author,
-                    UserMessageAuthor::Reviewer(meta)
-                        if meta.review_id == review_id
-                            && meta.review_session_id == review_session_id
+                    UserMessageAuthor::Dispatcher(meta)
+                        if meta.dispatch_id == dispatch_id
+                            && meta.dispatch_session_id == dispatch_session_id
                             && meta.round == 1
                 ));
             });
@@ -8770,12 +8950,12 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn preserving_user_message_author_keeps_reviewer_variant(cx: &mut TestAppContext) {
+    async fn preserving_user_message_author_keeps_dispatcher_variant(cx: &mut TestAppContext) {
         let (thread, _, _) = setup_thread_for_test(cx).await;
         let message_id = ClientUserMessageId::new();
-        let reviewer = ReviewerMessageMeta {
-            review_id: "review-1".into(),
-            review_session_id: acp_v2::SessionId::new("review-session"),
+        let dispatcher = DispatcherMessageMeta {
+            dispatch_id: "dispatch-1".into(),
+            dispatch_session_id: acp_v2::SessionId::new("dispatch-session"),
             round: 2,
         };
 
@@ -8784,7 +8964,7 @@ mod tests {
                 thread.upsert_user_message_with_author(
                     message_id.clone(),
                     Arc::from([UserMessageContent::Text("first".into())]),
-                    UserMessageAuthor::Reviewer(reviewer.clone()),
+                    UserMessageAuthor::Dispatcher(dispatcher.clone()),
                     cx,
                 );
                 thread.upsert_user_message_preserving_author(
@@ -8797,7 +8977,8 @@ mod tests {
                 let Message::User(message) = &**message else {
                     panic!("expected user message");
                 };
-                assert_eq!(message.author, UserMessageAuthor::Reviewer(reviewer));
+                assert_eq!(message.author, UserMessageAuthor::Dispatcher(dispatcher));
+                assert!(thread.dispatch_authority().is_empty());
             });
         });
     }

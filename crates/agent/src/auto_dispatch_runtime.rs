@@ -15,7 +15,7 @@ use util::ResultExt;
 use uuid::Uuid;
 
 const MAX_REPLY_BYTES: usize = 16 * 1024;
-const DEFAULT_PROMPT: &str = "Check progress against my authorized goal and latest constraints. Fix clear omissions first, then advance to the next authorized step. Don't ask whether to continue when no decision is needed. Finish when the goal is met. Ask only when I must choose, supply information, or grant authorization.";
+const DEFAULT_PROMPT: &str = include_str!("prompts/default_dispatch_prompt.txt");
 const ANSWER_SCOPE: &str = "Original Dispatch Agent questions and developer answers (JSON lines). Each answer applies only to its source question and step. Prior steps and earlier tasks are historical constraints only, never permission to act again. Preserve restrictions; never reuse one-time approval or infer general or tool permissions.";
 
 #[derive(Default)]

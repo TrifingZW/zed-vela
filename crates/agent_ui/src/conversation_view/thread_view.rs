@@ -6164,6 +6164,12 @@ impl ThreadView {
         if self.thread.read(cx).is_dispatch_session() {
             return Empty.into_any_element();
         }
+        let activity_bar = self.render_activity_bar(window, cx);
+        if self.is_subagent() && activity_bar.is_none() {
+            // A subagent has no editable composer. Without an activity bar the card
+            // would only draw its chrome around an empty editor row.
+            return Empty.into_any_element();
+        }
         // Use the same horizontal inset as a user message bubble so the card's
         // edges line up with the bubbles above it. Applying the inset to both
         // this container and the max width keeps the widths equal whether or
@@ -6174,7 +6180,6 @@ impl ThreadView {
             .content_width(cx)
             .map(|width| width - card_inset.to_pixels(window.rem_size()) * 2.);
         let has_messages = self.has_visible_conversation(cx);
-        let activity_bar = self.render_activity_bar(window, cx);
         let editor = self.render_message_editor(window, cx);
 
         // Drop shadows have no opaque surface to blend into on a transparent

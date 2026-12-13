@@ -520,7 +520,11 @@ impl MessageEditor {
             });
             let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
 
-            let mut editor = Editor::new(mode, buffer, None, window, cx);
+            // The prompt buffer is plain text, but it still needs the project so
+            // `editor::Format` can run the standard pipeline: it trims trailing
+            // whitespace, restores the final newline, and applies a formatter when
+            // one is available for the buffer's language.
+            let mut editor = Editor::new(mode, buffer, project.upgrade(), window, cx);
             editor.set_placeholder_text(placeholder, window, cx);
             editor.set_show_indent_guides(false, cx);
             editor.set_show_wrap_guides(false, cx);
@@ -4270,6 +4274,109 @@ mod tests {
             .unwrap();
 
         assert_eq!(content, vec!["してhello world".into()]);
+    }
+
+    #[gpui::test]
+    async fn test_message_editor_has_project_for_formatting(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({"file.rs": "fn main() {}"}))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let message_editor = cx.update(|window, cx| {
+            cx.new(|cx| {
+                MessageEditor::new(
+                    workspace.downgrade(),
+                    project.downgrade(),
+                    None,
+                    Default::default(),
+                    "Test Agent".into(),
+                    "Test",
+                    EditorMode::AutoHeight {
+                        min_lines: 1,
+                        max_lines: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        let editor = message_editor.update(cx, |message_editor, _| message_editor.editor.clone());
+        editor.read_with(cx, |editor, _| {
+            assert!(
+                editor.project().is_some(),
+                "the prompt editor needs a project so `editor::Format` can run"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_format_uses_the_editor_project(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let app_state = cx.update(AppState::test);
+        cx.update(|cx| {
+            editor::init(cx);
+            workspace::init(app_state.clone(), cx);
+        });
+
+        let project = Project::test(app_state.fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let workspace_handle = cx.weak_entity();
+            let message_editor = cx.new(|cx| {
+                MessageEditor::new(
+                    workspace_handle,
+                    project.downgrade(),
+                    None,
+                    Default::default(),
+                    "Test Agent".into(),
+                    "Test",
+                    EditorMode::AutoHeight {
+                        min_lines: 1,
+                        max_lines: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.add_item(
+                    Box::new(cx.new(|_| MessageEditorItem(message_editor.clone()))),
+                    true,
+                    true,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+            message_editor.read(cx).focus_handle(cx).focus(window, cx);
+            message_editor.read(cx).editor().clone()
+        });
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("hello   ", window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(editor::actions::Format);
+        cx.run_until_parked();
+
+        editor.update_in(&mut cx, |editor, _window, cx| {
+            assert_eq!(editor.text(cx), "hello\n");
+        });
     }
 
     #[gpui::test]

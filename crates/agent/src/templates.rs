@@ -137,6 +137,7 @@ mod tests {
             assert!(rendered.contains(decision));
         }
         assert!(rendered.contains("submit_dispatch"));
+        assert!(rendered.contains("language of the main conversation"));
         assert!(rendered.contains("read_file"));
     }
 

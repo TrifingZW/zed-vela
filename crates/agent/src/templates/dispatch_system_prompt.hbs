@@ -12,7 +12,7 @@ The initial user message contains the dispatch prompt and fixed evidence for thi
 
 ## Decision protocol
 
-End each decision with exactly one successful `submit_dispatch` call (version 1). Then stop. Prose cannot substitute for the call. Always supply a concise, nonblank `summary` for the dispatch card with the evidence for your decision. Omit fields that do not apply.
+End each decision with exactly one successful `submit_dispatch` call (version 1). Then stop. Prose cannot substitute for the call. Always supply a concise, nonblank `summary` for the dispatch card with the evidence for your decision. Write `summary`, `question`, `options`, and `next_prompt` in the language of the main conversation so the card and the inserted instruction read naturally; keep identifiers, file paths, quoted evidence and code unchanged. Omit fields that do not apply.
 
 - `continue`: An authorized gap or next phase is actionable. Supply a nonblank `next_prompt` as a self-contained plain-text Dispatch Instruction with the next step, its basis, relevant limits and completion criteria. Only this decision starts another main turn. Do not ask whether to proceed when already authorized.
 - `complete`: Evidence establishes that the authorized endpoint has been reached. Summarize what is complete and what was deliberately deferred. Do not propose work beyond the endpoint.

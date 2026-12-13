@@ -17,6 +17,9 @@ use uuid::Uuid;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const DEFAULT_PROMPT: &str = include_str!("prompts/default_dispatch_prompt.txt");
 const ANSWER_SCOPE: &str = "Original Dispatch Agent questions and developer answers (JSON lines). Each answer applies only to its source question and step. Prior steps and earlier tasks are historical constraints only, never permission to act again. Preserve restrictions; never reuse one-time approval or infer general or tool permissions.";
+// Appendices produced by the replaced automatic review feature carried a shorter
+// scope line. Keep accepting them so saved threads can still hand off.
+const LEGACY_ANSWER_SCOPE: &str = "Original Dispatch Agent questions and developer answers (JSON lines). Each answer applies only to its source question and step. Preserve restrictions; never reuse one-time approval or infer general or tool permissions.";
 
 #[derive(Default)]
 pub(super) struct DispatchRuntime {
@@ -837,7 +840,8 @@ fn dispatch_evidence(
         .entries()
         .iter()
         .enumerate()
-        .filter_map(|(index, entry)| entry.user_message().map(|message| (index, message)));
+        .filter_map(|(index, entry)| entry.user_message().map(|message| (index, message)))
+        .peekable();
     let mut root = None;
     let mut previous: Option<(ClientUserMessageId, usize)> = None;
     let mut answers = Vec::new();
@@ -846,6 +850,17 @@ fn dispatch_evidence(
     let mut seen = collections::HashSet::default();
     let mut ids = collections::HashSet::default();
     for (user, fully_retained) in parent.dispatch_user_history() {
+        // Zero-content command markers (`/compact`) stay in the native history,
+        // but a restored transcript drops them during replay. Only consume an
+        // ACP entry when the marker itself is present; otherwise the next real
+        // message would be paired with the wrong id.
+        let marker_present = user.content.is_empty()
+            && visible
+                .peek()
+                .is_some_and(|(_, message)| message.client_id.as_ref() == Some(&user.id));
+        if user.content.is_empty() && !marker_present {
+            continue;
+        }
         let (index, message) = visible.next().ok_or_else(missing_authority)?;
         ensure!(
             !message.is_optimistic
@@ -854,8 +869,6 @@ fn dispatch_evidence(
                 && message.author == user.author,
             missing_authority()
         );
-        // Command markers have no provider history, but still occupy a user
-        // entry in both histories. Keep the pairing aligned and skip them.
         if user.content.is_empty() {
             previous = Some((user.id.clone(), index));
             continue;
@@ -864,26 +877,30 @@ fn dispatch_evidence(
             UserMessageAuthor::Developer => {
                 // A correction may narrow a prior task, but cannot silently renew
                 // an earlier one-time approval. Keep the restrictions separately.
-                let original =
-                    message
-                        .content
-                        .source_blocks()
-                        .iter()
-                        .filter_map(|block| match block {
-                            acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
-                            _ => None,
-                        });
-                let native = user.content.iter().filter_map(|item| match item {
-                    crate::UserMessageContent::Text(text) => Some(text.as_str()),
-                    _ => None,
-                });
+                let original = message
+                    .content
+                    .source_blocks()
+                    .iter()
+                    .filter_map(|block| match block {
+                        acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let native = user
+                    .content
+                    .iter()
+                    .filter_map(|item| match item {
+                        crate::UserMessageContent::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
                 ensure!(
                     !message.indented
-                        && native.clone().any(|text| !text.trim().is_empty())
+                        && native.iter().any(|text| !text.trim().is_empty())
                         && !native
-                            .clone()
+                            .iter()
                             .any(|text| text.starts_with("<skill_content "))
-                        && original.eq(native),
+                        && original == native,
                     missing_authority()
                 );
                 root = Some(user.id.clone());
@@ -970,12 +987,19 @@ fn scoped_answer(card: &DispatchOutcome) -> Result<Option<serde_json::Value>> {
     let Some(answer) = card.answer.as_ref() else {
         return Ok(None);
     };
-    let question = card
+    // Legacy automatic review data could persist an answer without the question
+    // it belonged to. Such a record cannot be scoped to a step, so it stays on
+    // the card for display instead of invalidating the whole branch.
+    let Some(question) = card
         .question
         .as_deref()
         .filter(|text| !text.trim().is_empty())
-        .ok_or_else(missing_authority)?;
-    ensure!(!answer.trim().is_empty(), missing_authority());
+    else {
+        return Ok(None);
+    };
+    if answer.trim().is_empty() {
+        return Ok(None);
+    }
     Ok(Some(serde_json::json!({
         "dispatch_id": card.dispatch_id, "user_message_id": card.user_message_id,
         "dispatch_session_id": card.dispatch_session_id,
@@ -992,13 +1016,12 @@ fn record_retained_answers(
     answers: &[serde_json::Value],
     retained: &mut collections::HashSet<String>,
 ) -> Result<()> {
-    const LEGACY_SCOPE: &str = "Original Dispatch Agent questions and developer answers (JSON lines). Each answer applies only to its source question and step. Preserve restrictions; never reuse one-time approval or infer general or tool permissions.";
     let (scope, records) = suffix
         .strip_prefix("\n\n")
         .and_then(|suffix| suffix.split_once('\n'))
         .ok_or_else(missing_authority)?;
     ensure!(
-        !records.is_empty() && matches!(scope, ANSWER_SCOPE | LEGACY_SCOPE),
+        !records.is_empty() && matches!(scope, ANSWER_SCOPE | LEGACY_ANSWER_SCOPE),
         missing_authority()
     );
     for line in records.lines() {
@@ -1020,7 +1043,7 @@ fn record_retained_answers(
                 }
                 // Old appendices predate the attempt field. The carrier's own
                 // author, attempt and card have already been checked above.
-                if scope != LEGACY_SCOPE {
+                if scope != LEGACY_ANSWER_SCOPE {
                     return false;
                 }
                 let mut legacy = (*source).clone();

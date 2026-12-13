@@ -2679,15 +2679,7 @@ impl NativeAgentConnection {
             if submission.await?.is_none() {
                 return Ok(acp_v2::StopReason::Cancelled);
             }
-            completion.await?.map_err(|error| {
-                // Shared completions use Arc. Keep the typed pause across this
-                // bridge so it isn't reported as a protocol failure.
-                if let Some(pause) = error.downcast_ref::<crate::thread::DispatchPause>() {
-                    anyhow::Error::new(pause.clone())
-                } else {
-                    anyhow!("{error:#}")
-                }
-            })
+            completion.await?.map_err(|error| anyhow!("{error:#}"))
         })
     }
 

@@ -9,12 +9,12 @@ const BRIEF_PROMPT: &str = include_str!("../prompts/dispatch_brief_prompt.txt");
 
 /// A dispatch attempt that cannot continue on the current main turn. Its captured
 /// brief source is dropped so a resume cannot replay the same broken history.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct DispatchPause(String);
 
 impl DispatchPause {
-    pub(crate) fn new(message: impl Into<String>) -> anyhow::Error {
-        Self(message.into()).into()
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
     }
 }
 

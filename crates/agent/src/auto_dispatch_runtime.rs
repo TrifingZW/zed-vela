@@ -809,6 +809,7 @@ fn missing_authority() -> anyhow::Error {
     DispatchPause::new(
         "Cannot establish the original developer instructions on this branch. Clarify the scope in a new main turn.",
     )
+    .into()
 }
 
 fn dispatch_evidence(

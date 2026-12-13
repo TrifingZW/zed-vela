@@ -27,6 +27,7 @@ use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 /// - When sending a follow-up using an existing agent session_id, the agent already has the context from the previous turn. Send only a short, direct message. Do NOT repeat the original task or context.
 ///
 /// ### Parallel delegation patterns
+/// - When the user asks for parallel sub-agents, issue all independent `spawn_agent` calls together in one assistant message, one call per independent subtask, without waiting for earlier sub-agents to finish. Chain a call only when its input depends on an earlier result.
 /// - Run multiple independent information-seeking subtasks in parallel when you have distinct questions that can be answered independently.
 /// - Split implementation into disjoint codebase slices and spawn multiple agents for them in parallel when the write scopes do not overlap.
 /// - When a plan has multiple independent steps, prefer delegating those steps in parallel rather than serializing them unnecessarily.

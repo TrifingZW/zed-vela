@@ -180,6 +180,44 @@ mod tests {
     }
 
     #[test]
+    fn test_system_prompt_includes_parallel_subagent_guidance() {
+        let project = prompt_store::ProjectContext::default();
+        let templates = Templates::new();
+
+        let with_spawn_agent = SystemPromptTemplate {
+            project: &project,
+            available_tools: vec!["spawn_agent".into()],
+            model_name: None,
+            date: "2026-01-01".to_string(),
+            user_agents_md: None,
+            sandboxing: false,
+            is_linux: false,
+            is_windows: false,
+            shell: "bash".to_string(),
+        };
+        let rendered = with_spawn_agent.render(&templates).unwrap();
+        assert!(rendered.contains("## Multi-agent delegation"));
+        assert!(
+            rendered.contains("one call per independent subtask"),
+            "parallel subagent guidance must be present"
+        );
+
+        let without_spawn_agent = SystemPromptTemplate {
+            project: &project,
+            available_tools: vec!["echo".into()],
+            model_name: None,
+            date: "2026-01-01".to_string(),
+            user_agents_md: None,
+            sandboxing: false,
+            is_linux: false,
+            is_windows: false,
+            shell: "bash".to_string(),
+        };
+        let rendered = without_spawn_agent.render(&templates).unwrap();
+        assert!(!rendered.contains("## Multi-agent delegation"));
+    }
+
+    #[test]
     fn test_system_prompt_renders_user_agents_md_before_project_rules() {
         use prompt_store::{ProjectContext, RulesFileContext, WorktreeContext};
         use util::rel_path::RelPath;
